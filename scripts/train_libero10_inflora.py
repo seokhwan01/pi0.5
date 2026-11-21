@@ -1,0 +1,334 @@
+"""Single-GPU Pi0.5 vision InfLoRA continual training on LIBERO-10."""
+
+import argparse
+import dataclasses
+import json
+import logging
+import math
+import os
+from pathlib import Path
+import random
+import shutil
+
+# JAX is used for transforms/tree utilities only; reserve GPU memory for PyTorch.
+os.environ.setdefault("JAX_PLATFORMS", "cpu")
+os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
+
+import jax
+import numpy as np
+import safetensors.torch
+import torch
+
+from openpi.models_pytorch.vision_inflora import VisionInfLoRA
+from openpi.training.libero_inflora import StepBatchSampler
+from openpi.training.libero_inflora import load_plan
+
+
+def environment_report():
+    patched = False
+    try:
+        from transformers.models.siglip import check
+
+        patched = check.check_whether_transformers_replace_is_installed_correctly()
+    except ImportError:
+        pass
+    return {
+        "torch": torch.__version__,
+        "cuda": torch.cuda.is_available(),
+        "gpu": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
+        "bfloat16": torch.cuda.is_bf16_supported() if torch.cuda.is_available() else False,
+        "transformers_replace": patched,
+    }
+
+
+def collate(items):
+    return jax.tree.map(lambda *xs: torch.as_tensor(np.stack([np.asarray(x) for x in xs])), *items)
+
+
+def make_loader(dataset, args, start, stop, seed):
+    return torch.utils.data.DataLoader(
+        dataset,
+        batch_sampler=StepBatchSampler(len(dataset), args.batch_size, start, stop, seed),
+        num_workers=args.num_workers,
+        collate_fn=collate,
+        multiprocessing_context="spawn" if args.num_workers else None,
+        generator=torch.Generator().manual_seed(seed),
+    )
+
+
+def observation_from_batch(batch, device):
+    from openpi.models.model import Observation
+
+    batch = jax.tree.map(lambda x: x.to(device), batch)
+    return Observation.from_dict(batch), batch["actions"].float()
+
+
+def collect_statistics(model, adapter, dataset, args, seed, device):
+    from openpi.models_pytorch.preprocessing_pytorch import preprocess_observation_pytorch
+
+    model.eval()
+    with adapter.collect():
+        for batch in make_loader(dataset, args, 0, args.stat_batches, seed):
+            obs, _ = observation_from_batch(batch, device)
+            obs = preprocess_observation_pytorch(obs, train=False)
+            for name, image in obs.images.items():
+                # Do not let padded cameras (right wrist for LIBERO) enter GPM.
+                valid = obs.image_masks[name].bool()
+                if valid.any():
+                    model.paligemma_with_expert.embed_image(image[valid])
+    return adapter.statistics()
+
+
+def atomic_torch_save(value, path):
+    path = Path(path)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    torch.save(value, tmp)
+    tmp.replace(path)
+
+
+def save_training(adapter, optimizer, step, signature, path):
+    atomic_torch_save(
+        {
+            "signature": signature,
+            "step": step,
+            "adapter": adapter.adapter_state_dict(),
+            "optimizer": optimizer.state_dict(),
+            "torch_rng": torch.get_rng_state(),
+            "cuda_rng": torch.cuda.get_rng_state_all(),
+        },
+        path,
+    )
+
+
+def main(args):
+    report = environment_report()
+    print(json.dumps(report, indent=2))
+    if args.check_environment:
+        return
+    if args.plan is None or args.base_weights is None or args.output is None:
+        raise ValueError("--plan, --base-weights and --output are required for training")
+    if not report["transformers_replace"]:
+        raise RuntimeError("Install this repository's transformers_replace as documented in examples/libero/README.md")
+    if not report["cuda"] or not report["bfloat16"]:
+        raise RuntimeError("This trainer requires a CUDA GPU with bfloat16 support")
+    if int(os.environ.get("WORLD_SIZE", "1")) != 1:
+        raise ValueError("Use one GPU/process; this trainer does not implement DDP statistics reduction")
+    if (
+        min(args.rank, args.steps_per_task, args.batch_size, args.stat_batches, args.save_interval, args.cpu_threads)
+        <= 0
+    ):
+        raise ValueError("Rank, batch counts, training steps and save interval must be positive")
+    if not 1 <= args.stop_after_tasks <= 10 or args.num_workers < 0:
+        raise ValueError("stop-after-tasks must be 1..10 and num-workers must be nonnegative")
+    if not 0 < args.threshold_start <= args.threshold_end <= 1:
+        raise ValueError("Require 0 < threshold-start <= threshold-end <= 1")
+    if args.threshold_start == 1 or args.lr <= 0 or args.warmup_steps < 0:
+        raise ValueError("threshold-start must be < 1, lr > 0, warmup-steps >= 0")
+    plan_path = Path(args.plan).expanduser().resolve()
+    plan, plan_hash = load_plan(plan_path)
+    source = Path(args.base_weights).expanduser().resolve()
+    if source.is_dir():
+        source = source / "model.safetensors"
+    if not source.is_file():
+        raise FileNotFoundError(f"Pi0.5 base model.safetensors missing: {source}")
+    output = Path(args.output).expanduser().resolve()
+    signature = {
+        key: value
+        for key, value in vars(args).items()
+        if key not in ("resume", "stop_after_tasks", "check_environment", "output", "num_workers")
+    }
+    signature.update(plan_hash=plan_hash, base_weights=str(source), plan=str(plan_path))
+    if output.exists() and not args.resume:
+        raise FileExistsError(f"Output exists; use --resume or a new output path: {output}")
+    if args.resume:
+        if not (output / "run.json").is_file():
+            raise FileNotFoundError("No run.json found to resume")
+        if json.loads((output / "run.json").read_text()) != signature:
+            raise ValueError("Resume settings or task plan differ from the original run")
+    output.mkdir(parents=True, exist_ok=True)
+    if not args.resume:
+        (output / "run.json").write_text(json.dumps(signature, indent=2) + "\n")
+
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    torch.cuda.manual_seed_all(args.seed)
+    torch.set_num_threads(args.cpu_threads)
+    device = torch.device("cuda:0")
+
+    # Import heavy model/data dependencies only when actually training.
+    from openpi.models import pi0_config
+    from openpi.models_pytorch.pi0_pytorch import PI0Pytorch
+    from openpi.shared import normalize
+    from openpi.training import config
+    from openpi.training import data_loader
+
+    model_config = pi0_config.Pi0Config(
+        pi05=True,
+        action_horizon=10,
+        discrete_state_input=False,
+        dtype="bfloat16",
+        pytorch_compile_mode=None,
+    )
+    norm_stats = normalize.load(plan_path.parent)
+    template = config.get_config("pi05_libero")
+    # The standard pi05_libero policy will find its normalization at this asset id.
+    asset_id = template.data.assets.asset_id or template.data.repo_id
+    data_factory = dataclasses.replace(
+        template.data,
+        repo_id=plan["repo_id"],
+        base_config=config.DataConfig(prompt_from_task=True, lerobot_root=plan["data_root"]),
+    )
+    data_config = dataclasses.replace(
+        data_factory.create(plan_path.parent, model_config),
+        norm_stats=norm_stats,
+        lerobot_root=plan["data_root"],
+    )
+
+    start_task, gpm_state = 0, None
+    for position, task in enumerate(plan["tasks"]):
+        task_dir = output / f"task_{position:02d}"
+        completed = task_dir / "completed.json"
+        if not completed.exists():
+            break
+        metadata = json.loads(completed.read_text())
+        if metadata["suite_task_id"] != task["suite_task_id"] or metadata["plan_hash"] != plan_hash:
+            raise ValueError("Completed checkpoint does not match task plan")
+        source = task_dir / "model.safetensors"
+        if not source.is_file() or not (task_dir / "gpm.pt").is_file():
+            raise FileNotFoundError(f"Incomplete completed checkpoint: {task_dir}")
+        start_task = position + 1
+    if start_task >= args.stop_after_tasks:
+        logging.info("Requested tasks are already complete")
+        return
+
+    if start_task:
+        gpm_state = torch.load(source.with_name("gpm.pt"), map_location="cpu", weights_only=True)
+
+    model = PI0Pytorch(model_config)
+    safetensors.torch.load_model(model, str(source), strict=True)
+    model.to(device)
+    model.gradient_checkpointing_enable()
+    adapter = VisionInfLoRA(model, args.rank, gpm_state)
+    logging.info(
+        "Training %d B parameters across %d SigLIP blocks",
+        sum(p.numel() for p in adapter.parameters()),
+        len(adapter.layers),
+    )
+
+    for position in range(start_task, args.stop_after_tasks):
+        task = plan["tasks"][position]
+        task_dir = output / f"task_{position:02d}"
+        task_dir.mkdir(exist_ok=True)
+        task_config = dataclasses.replace(data_config, sample_indices_path=str(plan_path.parent / task["indices"]))
+        dataset = data_loader.create_torch_dataset(task_config, model_config.action_horizon, model_config)
+        dataset = data_loader.transform_dataset(dataset, task_config)
+        logging.info(
+            "Task %d / suite task %d: %s (%d frames)", position, task["suite_task_id"], task["name"], len(dataset)
+        )
+        training_path = task_dir / "training.pt"
+        optimizer = torch.optim.AdamW(adapter.parameters(), lr=args.lr, weight_decay=0.0)
+        start_step = 0
+        if args.resume and training_path.exists():
+            checkpoint = torch.load(training_path, map_location="cpu", weights_only=True)
+            if checkpoint["signature"] != signature:
+                raise ValueError("Training checkpoint configuration mismatch")
+            adapter.load_adapter_state_dict(checkpoint["adapter"])
+            optimizer.load_state_dict(checkpoint["optimizer"])
+            start_step = checkpoint["step"]
+            if not 0 <= start_step <= args.steps_per_task:
+                raise ValueError("Invalid training checkpoint step")
+            torch.set_rng_state(checkpoint["torch_rng"])
+            torch.cuda.set_rng_state_all(checkpoint["cuda_rng"])
+        else:
+            statistics = collect_statistics(model, adapter, dataset, args, args.seed + position * 100003, device)
+            adapter.initialize(statistics)
+            save_training(adapter, optimizer, 0, signature, training_path)
+        model.train()
+        loader = make_loader(dataset, args, start_step, args.steps_per_task, args.seed + position * 100003 + 1)
+        for step, batch in enumerate(loader, start=start_step):
+            warmup = min(args.warmup_steps, args.steps_per_task)
+            if step < warmup:
+                lr = args.lr * (step + 1) / warmup
+            else:
+                fraction = (step - warmup) / max(1, args.steps_per_task - warmup)
+                lr = args.lr * (0.1 + 0.9 * (1 + math.cos(math.pi * fraction)) / 2)
+            for group in optimizer.param_groups:
+                group["lr"] = lr
+            obs, actions = observation_from_batch(batch, device)
+            optimizer.zero_grad(set_to_none=True)
+            loss = model(obs, actions).mean()
+            if not torch.isfinite(loss):
+                raise FloatingPointError(f"Non-finite loss at task {position}, step {step}")
+            loss.backward()
+            grad_norm = torch.nn.utils.clip_grad_norm_(adapter.parameters(), 1.0, error_if_nonfinite=True)
+            if step == start_step and not any(
+                p.grad is not None and torch.count_nonzero(p.grad) for p in adapter.parameters()
+            ):
+                raise RuntimeError("No nonzero vision B gradients; check the loss-to-vision computation graph")
+            optimizer.step()
+            if step % 10 == 0:
+                logging.info(
+                    "task=%d step=%d loss=%.6f grad=%.5f lr=%.3g", position, step + 1, loss.item(), grad_norm, lr
+                )
+            if (step + 1) % args.save_interval == 0 or step + 1 == args.steps_per_task:
+                save_training(adapter, optimizer, step + 1, signature, training_path)
+
+        statistics = collect_statistics(model, adapter, dataset, args, args.seed + position * 100003, device)
+        threshold = args.threshold_start + (args.threshold_end - args.threshold_start) * position / 10
+        adapter.update_gpm(statistics, threshold)
+        adapter.merge()
+        # Export the ordinary Pi0.5 format: no adapter-aware serving changes needed.
+        with adapter.merged_model():
+            safetensors.torch.save_model(model, str(task_dir / "model.safetensors.tmp"))
+        (task_dir / "model.safetensors.tmp").replace(task_dir / "model.safetensors")
+        atomic_torch_save(adapter.gpm_state_dict(), task_dir / "gpm.pt")
+        normalize.save(task_dir / "assets" / asset_id, norm_stats)
+        shutil.copy2(plan_path, task_dir / "plan.json")
+        metadata = {
+            "position": position,
+            "suite_task_id": task["suite_task_id"],
+            "plan_hash": plan_hash,
+            "seen_suite_task_ids": [t["suite_task_id"] for t in plan["tasks"][: position + 1]],
+            "threshold": threshold,
+            "steps": args.steps_per_task,
+            "source": str(source),
+            "gpm": {name: {"mode": g.mode, "rank": g.basis.shape[1]} for name, g in adapter.gpm.items()},
+        }
+        marker = task_dir / "completed.json.tmp"
+        marker.write_text(json.dumps(metadata, indent=2) + "\n")
+        marker.replace(task_dir / "completed.json")
+        source = task_dir / "model.safetensors"
+        logging.info("Completed task %d. Standard policy checkpoint: %s", position, task_dir)
+    logging.info(
+        "Finished %d tasks. Run LIBERO rollouts separately; action loss is not a success-rate evaluation.",
+        args.stop_after_tasks,
+    )
+
+
+def parser():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--plan")
+    p.add_argument("--base-weights")
+    p.add_argument("--output")
+    p.add_argument("--rank", type=int, default=10)
+    p.add_argument("--steps-per-task", type=int, default=5000)
+    p.add_argument("--batch-size", type=int, default=1)
+    p.add_argument("--stat-batches", type=int, default=128)
+    p.add_argument("--lr", type=float, default=5e-4)
+    p.add_argument("--warmup-steps", type=int, default=100)
+    p.add_argument("--threshold-start", type=float, default=0.95)
+    p.add_argument("--threshold-end", type=float, default=1.0)
+    p.add_argument("--save-interval", type=int, default=500)
+    p.add_argument("--num-workers", type=int, default=0)
+    p.add_argument("--cpu-threads", type=int, default=8)
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--stop-after-tasks", type=int, default=10)
+    p.add_argument("--resume", action="store_true")
+    p.add_argument("--check-environment", action="store_true")
+    return p
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    main(parser().parse_args())
