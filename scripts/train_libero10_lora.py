@@ -4,6 +4,7 @@ import argparse
 import dataclasses
 import json
 import logging
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -32,6 +33,7 @@ def parse_args():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--stop-after-tasks", type=int, choices=range(1, 11), default=10)
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--wandb-enabled", action="store_true", help="Also sync training metrics to Weights & Biases.")
     parser.add_argument("--stage", type=int, choices=range(10), help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.exp_name in ("", ".", "..") or Path(args.exp_name).name != args.exp_name:
@@ -98,6 +100,8 @@ def make_stage_config(args, plan, run_dir, stage):
         weight_loader=weight_loaders.CheckpointWeightLoader(source),
         checkpoint_base_dir=str(args.checkpoint_base_dir),
         exp_name=f"{args.exp_name}/task_{stage:02d}",
+        project_name=os.environ.get("WANDB_PROJECT") or template.project_name,
+        wandb_enabled=args.wandb_enabled,
         resume=stage_dir(run_dir, stage).exists(),
         seed=args.seed + stage,
         batch_size=args.batch_size,
@@ -109,6 +113,9 @@ def make_stage_config(args, plan, run_dir, stage):
 
 
 def train_stage(args, plan, run_dir):
+    if args.wandb_enabled:
+        os.environ.setdefault("WANDB_RUN_GROUP", args.exp_name)
+
     import jax
     import train
 
@@ -116,7 +123,7 @@ def train_stage(args, plan, run_dir):
         raise RuntimeError("JAX did not detect a GPU. Check CUDA_VISIBLE_DEVICES and the JAX CUDA installation.")
     train_config = make_stage_config(args, plan, run_dir, args.stage)
     logging.info("Starting stage %d for suite task %d", args.stage, plan["tasks"][args.stage]["suite_task_id"])
-    train.main(train_config)
+    train.main(train_config, metrics_path=train_config.checkpoint_dir / "metrics.jsonl")
 
 
 def run_sequence(args, plan, plan_hash, run_dir):

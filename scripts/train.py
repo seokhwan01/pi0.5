@@ -1,7 +1,9 @@
 import dataclasses
 import functools
+import json
 import logging
 import os
+from pathlib import Path
 import platform
 from typing import Any
 
@@ -58,8 +60,9 @@ def init_wandb(config: _config.TrainConfig, *, resuming: bool, log_code: bool = 
     ckpt_dir = config.checkpoint_dir
     if not ckpt_dir.exists():
         raise FileNotFoundError(f"Checkpoint directory {ckpt_dir} does not exist.")
-    if resuming:
-        run_id = (ckpt_dir / "wandb_id.txt").read_text().strip()
+    wandb_id_path = ckpt_dir / "wandb_id.txt"
+    if resuming and wandb_id_path.is_file():
+        run_id = wandb_id_path.read_text().strip()
         wandb.init(id=run_id, resume="must", project=config.project_name)
     else:
         wandb.init(
@@ -67,7 +70,7 @@ def init_wandb(config: _config.TrainConfig, *, resuming: bool, log_code: bool = 
             config=dataclasses.asdict(config),
             project=config.project_name,
         )
-        (ckpt_dir / "wandb_id.txt").write_text(wandb.run.id)
+        wandb_id_path.write_text(wandb.run.id)
 
     if log_code:
         wandb.run.log_code(epath.Path(__file__).parent.parent)
@@ -194,7 +197,27 @@ def train_step(
     return new_state, info
 
 
-def main(config: _config.TrainConfig):
+def _trim_metrics_to_checkpoint(path: Path, completed_steps: int):
+    """Discard log entries for updates that will be replayed after a restart."""
+    if not path.exists():
+        return
+    records = path.read_text().splitlines()
+    retained = []
+    for i, record in enumerate(records):
+        try:
+            entry = json.loads(record)
+        except json.JSONDecodeError:
+            if i != len(records) - 1:
+                raise
+            break  # A forced stop can leave a partial last line.
+        if entry["step"] <= completed_steps:
+            retained.append(record)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text("".join(line + "\n" for line in retained))
+    tmp.replace(path)
+
+
+def main(config: _config.TrainConfig, *, metrics_path: Path | None = None):
     init_logging()
     logging.info(f"Running on: {platform.node()}")
 
@@ -251,6 +274,9 @@ def main(config: _config.TrainConfig):
     )
 
     start_step = int(train_state.step)
+    if metrics_path is not None:
+        _trim_metrics_to_checkpoint(metrics_path, start_step)
+        logging.info("Writing training metrics to %s", metrics_path)
     pbar = tqdm.tqdm(
         range(start_step, config.num_train_steps),
         initial=start_step,
@@ -263,11 +289,15 @@ def main(config: _config.TrainConfig):
         with sharding.set_mesh(mesh):
             train_state, info = ptrain_step(train_rng, train_state, batch)
         infos.append(info)
-        if step % config.log_interval == 0:
+        if step % config.log_interval == 0 or (metrics_path is not None and step + 1 == config.num_train_steps):
             stacked_infos = common_utils.stack_forest(infos)
             reduced_info = jax.device_get(jax.tree.map(jnp.mean, stacked_infos))
             info_str = ", ".join(f"{k}={v:.4f}" for k, v in reduced_info.items())
             pbar.write(f"Step {step}: {info_str}")
+            if metrics_path is not None:
+                record = {"step": step + 1, **{k: float(v) for k, v in reduced_info.items()}}
+                with metrics_path.open("a") as stream:
+                    stream.write(json.dumps(record) + "\n")
             wandb.log(reduced_info, step=step)
             infos = []
         batch = next(data_iter)

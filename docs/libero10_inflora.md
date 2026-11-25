@@ -124,6 +124,8 @@ CUDA_VISIBLE_DEVICES=7 XLA_PYTHON_CLIENT_MEM_FRACTION=0.95 uv run --no-sync scri
 
 첫 두 태스크에서 시작과 이어받기만 확인하려면 별도 실험 이름(예: `seq_lora_smoke`)으로 `--stop-after-tasks 2 --steps-per-task 2`를 사용합니다. 같은 실험에서 학습을 이어갈 때는 기존 명령에 `--resume`을 붙입니다. SigLIP 전체도 학습하므로 A5000 24GB에서 메모리가 충분한지는 이 테스트로 확인합니다.
 
+훈련 loss, gradient norm, parameter norm은 태스크 폴더의 `metrics.jsonl`에 로그 주기(기본 100스텝)마다 저장됩니다. `step`은 해당 태스크에서 완료한 업데이트 수입니다. W&B에도 기록하려면 서버에서 `WANDB_API_KEY`, `WANDB_ENTITY`, `WANDB_PROJECT`를 설정한 뒤 학습 명령에 `--wandb-enabled`를 붙입니다. 이미 학습 중이라면 저장이 끝난 체크포인트에서 `--resume --wandb-enabled`로 이어갈 수 있습니다. 재시작하기 전 loss는 W&B에 소급해서 올라가지 않습니다.
+
 기본 순서에서 첫 태스크의 완성된 체크포인트는 `checkpoints/pi05_libero_seq_lora/seq_lora_10k/task_00/9999`입니다. `9999`는 0부터 센 마지막 업데이트 번호이며 10,000스텝을 마친 상태입니다. 각 태스크 폴더에 학습 상태와 평가용 가중치가 함께 저장됩니다.
 
 평가할 때는 해당 단계의 JAX 체크포인트를 아래처럼 올립니다.
