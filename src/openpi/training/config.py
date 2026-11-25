@@ -995,6 +995,28 @@ _CONFIGS = [
     *polaris_config.get_polaris_configs(),
 ]
 
+# Plain Pi0.5 LoRA settings with the LIBERO observation and action pipeline.
+_libero = next(config for config in _CONFIGS if config.name == "pi05_libero")
+_droid_lora = next(config for config in _CONFIGS if config.name == "pi05_droid_finetune")
+_libero_lora_model = dataclasses.replace(
+    _libero.model,
+    paligemma_variant=_droid_lora.model.paligemma_variant,
+    action_expert_variant=_droid_lora.model.action_expert_variant,
+)
+_CONFIGS.append(
+    dataclasses.replace(
+        _droid_lora,
+        name="pi05_libero_seq_lora",
+        model=_libero_lora_model,
+        data=_libero.data,
+        freeze_filter=_libero_lora_model.get_freeze_filter(),
+        num_train_steps=10_000,
+        num_workers=0,
+        keep_period=None,
+        wandb_enabled=False,
+    )
+)
+
 if len({config.name for config in _CONFIGS}) != len(_CONFIGS):
     raise ValueError("Config names must be unique.")
 _CONFIGS_DICT = {config.name: config for config in _CONFIGS}

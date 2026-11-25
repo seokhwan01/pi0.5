@@ -1,0 +1,187 @@
+"""Train the standard OpenPI Pi0.5 LoRA baseline, one LIBERO-10 task at a time."""
+
+import argparse
+import dataclasses
+import json
+import logging
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+from filelock import FileLock
+
+from openpi.training.libero_inflora import load_plan
+
+CONFIG_NAME = "pi05_libero_seq_lora"
+ASSET_ID = "physical-intelligence/libero"
+BASE_PARAMS = "gs://openpi-assets/checkpoints/pi05_base/params"
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--plan", required=True, type=Path)
+    parser.add_argument("--exp-name", required=True)
+    parser.add_argument("--base-params", default=BASE_PARAMS, help="JAX params directory for pi05_base.")
+    parser.add_argument("--checkpoint-base-dir", type=Path, default=Path("checkpoints"))
+    parser.add_argument("--steps-per-task", type=int, default=10_000)
+    parser.add_argument("--batch-size", type=int, default=1)
+    parser.add_argument("--fsdp-devices", type=int, default=1)
+    parser.add_argument("--num-workers", type=int, default=0)
+    parser.add_argument("--save-interval", type=int, default=1000)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--stop-after-tasks", type=int, choices=range(1, 11), default=10)
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--stage", type=int, choices=range(10), help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.exp_name in ("", ".", "..") or Path(args.exp_name).name != args.exp_name:
+        parser.error("--exp-name must be a single directory name")
+    if min(args.steps_per_task, args.batch_size, args.fsdp_devices, args.save_interval) <= 0 or args.num_workers < 0:
+        parser.error("step counts, batch size, and device count must be positive; workers must be nonnegative")
+    if args.stage is not None and args.stage >= args.stop_after_tasks:
+        parser.error("stage must precede --stop-after-tasks")
+    args.plan = args.plan.resolve()
+    args.checkpoint_base_dir = args.checkpoint_base_dir.resolve()
+    if "://" not in args.base_params:
+        args.base_params = str(Path(args.base_params).expanduser().resolve())
+    return args
+
+
+def write_json(path, value):
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(value, indent=2) + "\n")
+    tmp.replace(path)
+
+
+def stage_dir(run_dir, stage):
+    return run_dir / f"task_{stage:02d}"
+
+
+def final_checkpoint(run_dir, stage, steps):
+    # The shared trainer names its final checkpoint by the zero-based update index.
+    return stage_dir(run_dir, stage) / str(steps - 1)
+
+
+def checkpoint_is_complete(path):
+    return (
+        (path / "params").is_dir()
+        and (path / "train_state").is_dir()
+        and (path / "assets" / ASSET_ID / "norm_stats.json").is_file()
+    )
+
+
+def make_stage_config(args, plan, run_dir, stage):
+    from openpi.training import config
+    from openpi.training import weight_loaders
+
+    template = config.get_config(CONFIG_NAME)
+    indices = args.plan.parent / plan["tasks"][stage]["indices"]
+    data = dataclasses.replace(
+        template.data,
+        repo_id=plan["repo_id"],
+        assets=config.AssetsConfig(assets_dir=str(run_dir / "normalization"), asset_id=ASSET_ID),
+        base_config=dataclasses.replace(
+            template.data.base_config,
+            lerobot_root=plan["data_root"],
+            sample_indices_path=str(indices),
+        ),
+    )
+    source = args.base_params
+    if stage:
+        previous = final_checkpoint(run_dir, stage - 1, args.steps_per_task)
+        if not checkpoint_is_complete(previous):
+            raise FileNotFoundError(f"Previous task checkpoint is incomplete: {previous}")
+        source = str(previous / "params")
+    return dataclasses.replace(
+        template,
+        data=data,
+        weight_loader=weight_loaders.CheckpointWeightLoader(source),
+        checkpoint_base_dir=str(args.checkpoint_base_dir),
+        exp_name=f"{args.exp_name}/task_{stage:02d}",
+        resume=stage_dir(run_dir, stage).exists(),
+        seed=args.seed + stage,
+        batch_size=args.batch_size,
+        fsdp_devices=args.fsdp_devices,
+        num_workers=args.num_workers,
+        num_train_steps=args.steps_per_task,
+        save_interval=args.save_interval,
+    )
+
+
+def train_stage(args, plan, run_dir):
+    import jax
+    import train
+
+    if not any(device.platform in ("gpu", "cuda", "rocm") for device in jax.devices()):
+        raise RuntimeError("JAX did not detect a GPU. Check CUDA_VISIBLE_DEVICES and the JAX CUDA installation.")
+    train_config = make_stage_config(args, plan, run_dir, args.stage)
+    logging.info("Starting stage %d for suite task %d", args.stage, plan["tasks"][args.stage]["suite_task_id"])
+    train.main(train_config)
+
+
+def run_sequence(args, plan, plan_hash, run_dir):
+    signature = {
+        "config": CONFIG_NAME,
+        "plan_hash": plan_hash,
+        "base_params": args.base_params,
+        "steps_per_task": args.steps_per_task,
+        "batch_size": args.batch_size,
+        "fsdp_devices": args.fsdp_devices,
+        "seed": args.seed,
+    }
+    run_dir.parent.mkdir(parents=True, exist_ok=True)
+    with FileLock(run_dir.parent / f".{run_dir.name}.lock", timeout=0):
+        run_file = run_dir / "run.json"
+        if args.resume:
+            if not run_file.is_file() or json.loads(run_file.read_text()) != signature:
+                raise ValueError(f"Cannot resume: settings or task plan do not match {run_file}")
+        else:
+            run_dir.mkdir()
+            write_json(run_file, signature)
+
+        norm_dir = run_dir / "normalization" / ASSET_ID
+        norm_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(args.plan.parent / "norm_stats.json", norm_dir / "norm_stats.json")
+
+        order = [task["suite_task_id"] for task in plan["tasks"]]
+        for stage in range(args.stop_after_tasks):
+            checkpoint = final_checkpoint(run_dir, stage, args.steps_per_task)
+            marker = stage_dir(run_dir, stage) / "completed.json"
+            metadata = {
+                "position": stage,
+                "suite_task_id": order[stage],
+                "seen_suite_task_ids": order[: stage + 1],
+                "plan_hash": plan_hash,
+                "steps": args.steps_per_task,
+                "checkpoint_step": args.steps_per_task - 1,
+                "policy_config": CONFIG_NAME,
+            }
+            if marker.exists() and (
+                json.loads(marker.read_text()) != metadata or not checkpoint_is_complete(checkpoint)
+            ):
+                raise ValueError(f"Completed stage metadata or checkpoint is inconsistent: {marker}")
+            if not checkpoint_is_complete(checkpoint):
+                # A fresh JAX process releases the previous task's GPU and host memory.
+                subprocess.run(
+                    [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:], "--stage", str(stage)],
+                    check=True,
+                )
+                if not checkpoint_is_complete(checkpoint):
+                    raise FileNotFoundError(f"Final task checkpoint is incomplete: {checkpoint}")
+            write_json(marker, metadata)
+            logging.info("Stage %d complete. Serve %s with config %s", stage, checkpoint, CONFIG_NAME)
+
+
+def main():
+    logging.basicConfig(level=logging.INFO)
+    args = parse_args()
+    plan, plan_hash = load_plan(args.plan)
+    run_dir = args.checkpoint_base_dir / CONFIG_NAME / args.exp_name
+    if args.stage is None:
+        run_sequence(args, plan, plan_hash, run_dir)
+    else:
+        train_stage(args, plan, run_dir)
+
+
+if __name__ == "__main__":
+    main()

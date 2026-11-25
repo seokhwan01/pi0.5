@@ -1,9 +1,7 @@
-import os
-os.environ["CUDA_VISIBLE_DEVICES"] = "7"
-
 import dataclasses
 import functools
 import logging
+import os
 import platform
 from typing import Any
 
@@ -29,6 +27,8 @@ import openpi.training.optimizer as _optimizer
 import openpi.training.sharding as sharding
 import openpi.training.utils as training_utils
 import openpi.training.weight_loaders as _weight_loaders
+
+os.environ.setdefault("CUDA_VISIBLE_DEVICES", "7")
 
 
 def init_logging():

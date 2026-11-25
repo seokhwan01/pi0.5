@@ -44,6 +44,7 @@ class Args:
     # Utils
     #################################################################################################################
     video_out_path: str = "data/libero/videos"  # Path to save videos
+    save_videos: bool = True  # Disable for large batches of continual-learning rollouts
 
     seed: int = 7  # Random Seed (for reproducibility)
 
@@ -62,7 +63,8 @@ def eval_libero(args: Args) -> None:
         raise ValueError("num_trials_per_task must be positive")
     logging.info(f"Task suite: {args.task_suite_name}")
 
-    pathlib.Path(args.video_out_path).mkdir(parents=True, exist_ok=True)
+    if args.save_videos:
+        pathlib.Path(args.video_out_path).mkdir(parents=True, exist_ok=True)
 
     if args.task_suite_name == "libero_spatial":
         max_steps = 220  # longest training demo has 193 steps
@@ -132,8 +134,8 @@ def eval_libero(args: Args) -> None:
                         image_tools.resize_with_pad(wrist_img, args.resize_size, args.resize_size)
                     )
 
-                    # Save preprocessed image for replay video
-                    replay_images.append(img)
+                    if args.save_videos:
+                        replay_images.append(img)
 
                     if not action_plan:
                         # Finished executing previous action chunk -- compute new chunk
@@ -169,6 +171,8 @@ def eval_libero(args: Args) -> None:
                     t += 1
 
                 except Exception as e:
+                    if args.results_path is not None:
+                        raise RuntimeError(f"Rollout aborted at task {task_id}, episode {episode_idx}") from e
                     logging.error(f"Caught exception: {e}")
                     break
 
@@ -209,7 +213,20 @@ def eval_libero(args: Args) -> None:
     if args.results_path is not None:
         path = pathlib.Path(args.results_path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({"suite": args.task_suite_name, "tasks": task_results}, indent=2) + "\n")
+        result = {
+            "suite": args.task_suite_name,
+            "evaluation": {
+                "seed": args.seed,
+                "resize_size": args.resize_size,
+                "replan_steps": args.replan_steps,
+                "num_steps_wait": args.num_steps_wait,
+                "max_steps": max_steps,
+            },
+            "tasks": task_results,
+        }
+        tmp_path = path.with_name(path.name + ".tmp")
+        tmp_path.write_text(json.dumps(result, indent=2) + "\n")
+        tmp_path.replace(path)
 
 
 def _get_libero_env(task, resolution, seed):
