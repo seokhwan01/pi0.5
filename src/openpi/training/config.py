@@ -764,6 +764,40 @@ _CONFIGS = [
         pytorch_weight_path="/path/to/your/pytorch_weight_path",
         num_train_steps=30_000,
     ),
+    TrainConfig(
+        name="pi05_libero_seq_lora",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_dim=32,
+            action_horizon=10,
+            discrete_state_input=False,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+        ),
+        data=LeRobotLiberoDataConfig(
+            repo_id="physical-intelligence/libero",
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=False,
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        freeze_filter=pi0_config.Pi0Config(
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+        ).get_freeze_filter(),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=1_000,
+            peak_lr=2.5e-5,
+            decay_steps=30_000,
+            decay_lr=2.5e-6,
+        ),
+        optimizer=_optimizer.AdamW(b1=0.9, b2=0.95, eps=1e-8, weight_decay=1e-10, clip_gradient_norm=1.0),
+        ema_decay=None,
+        num_train_steps=10_000,
+        batch_size=1,
+        num_workers=0,
+        keep_period=None,
+        wandb_enabled=False,
+    ),
     #
     # Fine-tuning Aloha configs.
     #
@@ -994,28 +1028,6 @@ _CONFIGS = [
     *roboarena_config.get_roboarena_configs(),
     *polaris_config.get_polaris_configs(),
 ]
-
-# Plain Pi0.5 LoRA settings with the LIBERO observation and action pipeline.
-_libero = next(config for config in _CONFIGS if config.name == "pi05_libero")
-_droid_lora = next(config for config in _CONFIGS if config.name == "pi05_droid_finetune")
-_libero_lora_model = dataclasses.replace(
-    _libero.model,
-    paligemma_variant=_droid_lora.model.paligemma_variant,
-    action_expert_variant=_droid_lora.model.action_expert_variant,
-)
-_CONFIGS.append(
-    dataclasses.replace(
-        _droid_lora,
-        name="pi05_libero_seq_lora",
-        model=_libero_lora_model,
-        data=_libero.data,
-        freeze_filter=_libero_lora_model.get_freeze_filter(),
-        num_train_steps=10_000,
-        num_workers=0,
-        keep_period=None,
-        wandb_enabled=False,
-    )
-)
 
 if len({config.name for config in _CONFIGS}) != len(_CONFIGS):
     raise ValueError("Config names must be unique.")
