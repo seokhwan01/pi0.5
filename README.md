@@ -306,6 +306,64 @@ JAX and PyTorch implementations handle precision as follows:
 
 With torch.compile, inference speed is comparable between JAX and PyTorch.
 
+## Pi0.5 KeepLoRA로 LIBERO-10 순차 학습
+
+이 포크의 PyTorch 학습 스크립트는 SigLIP 27개, Gemma 18개, Action Expert 18개 블록의 Attention K/V에 KeepLoRA를 적용합니다. 각 태스크 시작 시 행동 예측 손실의 gradient에서 사전학습 가중치와 이전 태스크 activation의 주요 방향을 제거합니다. 투영한 gradient로 LoRA를 초기화하고 입력 쪽 `lora_A`는 고정한 채 `lora_B`를 학습합니다. [KeepLoRA 논문](https://arxiv.org/abs/2601.19659)
+
+### 서버에서 학습
+
+서버의 저장소 루트에서 실행합니다. bfloat16을 지원하는 CUDA GPU 한 장을 사용하며, 아래 GPU 번호 `0`은 배정받은 번호로 바꿉니다. 환경 설치, PyTorch 베이스 체크포인트 변환, LIBERO-10 계획 파일 생성은 준비 안내의 1~3절을 따릅니다. 이미 `checkpoints/pi05_base_pytorch/model.safetensors`와 `data/libero10_plan/plan.json`이 있으면 준비된 파일을 재사용합니다. [준비 안내](docs/libero10_inflora.md)
+
+첫 두 태스크를 각각 2스텝씩 돌려 학습과 보호 공간 갱신을 확인합니다. `--stat-batches`는 태스크 시작 시 gradient를 구할 배치 수와 태스크 종료 후 activation을 수집할 배치 수를 지정합니다.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 uv run --no-sync scripts/train_libero10_inflora.py \
+  --method keeplora --rank 10 --batch-size 1 \
+  --plan data/libero10_plan/plan.json \
+  --base-weights checkpoints/pi05_base_pytorch \
+  --output checkpoints/libero10_keeplora_smoke \
+  --stop-after-tasks 2 --steps-per-task 2 --stat-batches 2
+```
+
+전체 학습은 새 출력 폴더에서 시작합니다. 아래 예시는 계획에 저장된 순서로 태스크 10개를 각각 10,000스텝 학습합니다. 같은 실험을 이어서 실행하려면 동일한 명령에 `--resume`을 붙입니다.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 uv run --no-sync scripts/train_libero10_inflora.py \
+  --method keeplora --rank 10 --batch-size 1 \
+  --plan data/libero10_plan/plan.json \
+  --base-weights checkpoints/pi05_base_pytorch \
+  --output checkpoints/libero10_keeplora \
+  --steps-per-task 10000 --stat-batches 128
+```
+
+### 서버 추론과 로컬 평가
+
+학습이 끝난 단계마다 합쳐진 모델이 `task_XX/model.safetensors`에 저장됩니다. 예를 들어 태스크 0과 1을 학습한 뒤에는 서버에서 `task_01`을 엽니다.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 JAX_PLATFORMS=cpu uv run --no-sync scripts/serve_policy.py \
+  --port 8018 policy:checkpoint --policy.config pi05_libero \
+  --policy.dir checkpoints/libero10_keeplora/task_01
+```
+
+로컬에서는 LIBERO 환경을 활성화합니다. 아래 예시는 SSH 터널(`ssh -N -L 8018:127.0.0.1:8018 USER@SERVER`)을 열어둔 상태에서 태스크 0과 1을 각각 5번 평가하고 JSON과 MP4를 저장합니다. 다른 단계를 평가할 때는 해당 체크포인트의 `completed.json`에 기록된 `seen_suite_task_ids`로 바꾸고, 각 단계의 JSON과 영상 경로에 해당 단계 번호를 씁니다. [LIBERO 환경 설정](examples/libero/README.md#without-docker-not-recommended)
+
+```bash
+MUJOCO_GL=egl python examples/libero/main.py \
+  --args.host 127.0.0.1 --args.port 8018 --args.task-suite-name libero_10 \
+  --args.task-ids 0 1 --args.num-trials-per-task 5 \
+  --args.results-path data/libero10_keeplora_eval/task_01.json \
+  --args.video-out-path data/libero10_keeplora_eval/videos_task_01
+```
+
+평가한 모든 단계의 JSON을 모은 뒤 CL 결과표를 생성합니다. 평가 머신이 따로 있다면 서버의 `data/libero10_plan/plan.json`을 같은 상대 경로에 복사합니다. 첫 두 단계만 평가했다면 아래 명령에 `--stages 2`를 붙입니다.
+
+```bash
+python3 scripts/summarize_libero10_cl.py \
+  --plan data/libero10_plan/plan.json --results-dir data/libero10_keeplora_eval \
+  --method 'Pi0.5 + KeepLoRA'
+```
+
 ## Troubleshooting
 
 We will collect common issues and their solutions here. If you encounter an issue, please check here first. If you can't find a solution, please file an issue on the repo (see [here](CONTRIBUTING.md) for guidelines).

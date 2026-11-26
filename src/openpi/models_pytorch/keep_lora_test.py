@@ -1,0 +1,84 @@
+import copy
+from types import SimpleNamespace
+
+import safetensors.torch
+import torch
+from torch import nn
+
+from openpi.models_pytorch.keep_lora import KeepLoRA
+from openpi.models_pytorch.keep_lora import transformer_stack
+
+
+def tiny_model():
+    model = nn.Module()
+    for name in ("vision_tower", "language_model", "gemma_expert"):
+        attention = nn.Module()
+        attention.q_proj = nn.Linear(8, 8)
+        attention.k_proj = nn.Linear(8, 8)
+        attention.v_proj = nn.Linear(8, 8)
+        setattr(model, name, nn.ModuleDict({"self_attn": attention}))
+    return model
+
+
+def forward(model, x):
+    return torch.cat([projection(x) for _, projection in model.named_modules() if isinstance(projection, nn.Linear)])
+
+
+def test_initialization_projection_and_checkpoint(tmp_path):
+    torch.manual_seed(19)
+    model = tiny_model()
+    reference = copy.deepcopy(model)
+    x = torch.randn(2, 8)
+    target = torch.randn_like(forward(model, x))
+    original = forward(model, x).detach()
+    adapter = KeepLoRA(model, rank=2)
+    adapter.initialize_from_loss(((forward(model, x) - target).square().mean() for _ in range(2)), weight_energy=0.5)
+
+    torch.testing.assert_close(forward(model, x), original, rtol=0, atol=0)
+    assert {transformer_stack(name) for name, _ in adapter.projections()} == {"SigLIP", "Gemma", "Action Expert"}
+    assert len([p for p in model.parameters() if p.requires_grad]) == 6
+    for name, layer in adapter.projections():
+        protected = adapter.gpm[name].basis
+        assert torch.linalg.vector_norm(layer.lora_A.double() @ protected) < 1e-5
+        assert torch.count_nonzero(layer.lora_B_initial) > 0
+        assert layer.weight.grad is None
+
+    optimizer = torch.optim.AdamW(adapter.parameters(), lr=0.01)
+    (forward(model, x) - target).square().mean().backward()
+    assert all(p.grad is not None and torch.count_nonzero(p.grad) > 0 for p in adapter.parameters())
+    optimizer.step()
+    adapted = forward(model, x).detach()
+    assert not torch.equal(adapted, original)
+
+    resumed = copy.deepcopy(reference)
+    resumed_adapter = KeepLoRA(resumed, rank=2, gpm_state=adapter.gpm_state_dict())
+    resumed_adapter.load_adapter_state_dict(adapter.adapter_state_dict())
+    torch.testing.assert_close(forward(resumed, x), adapted, rtol=0, atol=0)
+
+    adapter.merge()
+    with adapter.merged_model():
+        safetensors.torch.save_model(model, str(tmp_path / "model.safetensors"))
+    safetensors.torch.load_model(reference, str(tmp_path / "model.safetensors"), strict=True)
+    torch.testing.assert_close(forward(reference, x), adapted)
+
+
+def test_subspace_statistics_exclude_missing_cameras_and_token_padding():
+    model = tiny_model()
+    adapter = KeepLoRA(model, rank=2)
+    observation = SimpleNamespace(
+        image_masks={"base_0_rgb": torch.tensor([True]), "right_wrist_0_rgb": torch.tensor([False])},
+        tokenized_prompt_mask=torch.tensor([[True, False]]),
+        state=torch.zeros(1, 8),
+    )
+    valid = torch.tensor([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]).reshape(1, 1, 8)
+    padding = torch.roll(valid, shifts=1, dims=-1) * 100
+    with adapter.collect():
+        adapter.set_observation_masks(observation)
+        for x in (valid, valid, padding):
+            model.vision_tower.self_attn.k_proj(x)
+        model.language_model.self_attn.k_proj(torch.cat([valid, valid, padding, valid, padding], dim=1))
+        model.gemma_expert.self_attn.k_proj(valid)
+    adapter.update_protection(0.95)
+    for memory in adapter.gpm.values():
+        assert memory.mode == "remove"
+        torch.testing.assert_close(memory.basis.abs(), valid.reshape(8, 1).double())

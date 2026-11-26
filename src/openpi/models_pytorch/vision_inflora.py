@@ -116,31 +116,43 @@ class InfLoRALinear(nn.Linear):
 class VisionInfLoRA:
     """Wrap SigLIP projections only; freeze every other model parameter."""
 
+    projection_type = InfLoRALinear
+    adapter_tensors = ("lora_A", "lora_B")
+
+    @staticmethod
+    def is_target(name):
+        return "vision_tower" in name and name.endswith(".self_attn")
+
     def __init__(self, model, rank, gpm_state=None):
         model.requires_grad_(requires_grad=False)
         self.layers = []
         self.names = []
         for name, module in model.named_modules():
-            if "vision_tower" in name and name.endswith("self_attn"):
+            if self.is_target(name):
                 if not isinstance(module.k_proj, nn.Linear) or not isinstance(module.v_proj, nn.Linear):
                     raise TypeError(f"Expected Linear K/V projections at {name}")
                 if isinstance(module.k_proj, InfLoRALinear):
                     raise ValueError("InfLoRA is already installed")
                 if module.k_proj.in_features != module.v_proj.in_features:
                     raise ValueError(f"K/V input dimensions differ at {name}")
-                module.k_proj = InfLoRALinear(module.k_proj, rank)
-                module.v_proj = InfLoRALinear(module.v_proj, rank)
+                module.k_proj = self.projection_type(module.k_proj, rank)
+                module.v_proj = self.projection_type(module.v_proj, rank)
                 self.layers.append(module)
                 self.names.append(name)
         if not self.layers:
-            raise ValueError("No SigLIP vision_tower.*.self_attn modules found")
-        if gpm_state is not None and set(gpm_state) != set(self.names):
-            raise ValueError("Saved DualGPM layer names do not match this model")
-        self.gpm = {
-            name: DualGPM() if gpm_state is None else DualGPM.from_state_dict(gpm_state[name]) for name in self.names
-        }
+            raise ValueError("No target self-attention modules found")
+        self.gpm = self.make_gpm(gpm_state)
         self._sums = {}
         self._counts = {}
+
+    def make_gpm(self, gpm_state):
+        return self.load_gpm(self.names, gpm_state)
+
+    @staticmethod
+    def load_gpm(names, gpm_state):
+        if gpm_state is not None and set(gpm_state) != set(names):
+            raise ValueError("Saved DualGPM layer names do not match this model")
+        return {name: DualGPM() if gpm_state is None else DualGPM.from_state_dict(gpm_state[name]) for name in names}
 
     def parameters(self):
         return [p.lora_B for layer in self.layers for p in (layer.k_proj, layer.v_proj)]
@@ -197,7 +209,7 @@ class VisionInfLoRA:
             f"{name}.{key}.{part}": getattr(getattr(layer, key), part).detach().cpu().clone()
             for name, layer in zip(self.names, self.layers, strict=True)
             for key in ("k_proj", "v_proj")
-            for part in ("lora_A", "lora_B")
+            for part in self.adapter_tensors
         }
 
     @torch.no_grad()
@@ -207,7 +219,7 @@ class VisionInfLoRA:
             raise ValueError("Adapter checkpoint keys do not match")
         for name, layer in zip(self.names, self.layers, strict=True):
             for key in ("k_proj", "v_proj"):
-                for part in ("lora_A", "lora_B"):
+                for part in self.adapter_tensors:
                     target = getattr(getattr(layer, key), part)
                     value = state[f"{name}.{key}.{part}"]
                     if target.shape != value.shape:
