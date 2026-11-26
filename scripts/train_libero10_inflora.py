@@ -139,6 +139,33 @@ def wandb_task(args, task_dir, task):
         yield run
 
 
+@torch.no_grad()
+def split_matrix_norm(model):
+    """Cache the fixed part of the OpenPI-style matrix parameter norm for this task."""
+    embedding_weights = {id(module.weight) for module in model.modules() if isinstance(module, torch.nn.Embedding)}
+    fixed = torch.zeros((), device=next(model.parameters()).device, dtype=torch.float32)
+    trainable = []
+    for name, parameter in model.named_parameters():
+        if parameter.ndim <= 1 or id(parameter) in embedding_weights or ".lm_head." in f".{name}.":
+            continue
+        if parameter.requires_grad:
+            trainable.append(parameter)
+        else:
+            fixed += torch.linalg.vector_norm(parameter, dtype=torch.float32).square()
+    for name, buffer in model.named_buffers():
+        if name.endswith(".lora_A"):
+            fixed += torch.linalg.vector_norm(buffer, dtype=torch.float32).square()
+    return fixed, trainable
+
+
+@torch.no_grad()
+def matrix_param_norm(fixed, trainable):
+    squared_norm = fixed + sum(
+        torch.linalg.vector_norm(parameter, dtype=torch.float32).square() for parameter in trainable
+    )
+    return squared_norm.sqrt().item()
+
+
 def save_training(adapter, optimizer, step, signature, path):
     atomic_torch_save(
         {
@@ -338,6 +365,8 @@ def main(args):
         model.train()
         loader = make_loader(dataset, args, start_step, args.steps_per_task, args.seed + position * 100003 + 1)
         with wandb_task(args, task_dir, task) as run:
+            if run is not None:
+                fixed_norm, trainable_weights = split_matrix_norm(model)
             for step, batch in enumerate(loader, start=start_step):
                 warmup = min(args.warmup_steps, args.steps_per_task)
                 if step < warmup:
@@ -376,7 +405,15 @@ def main(args):
                         lr,
                     )
                     if run is not None:
-                        run.log({"loss": loss_value, "grad_norm": grad_value, "learning_rate": lr}, step=step + 1)
+                        run.log(
+                            {
+                                "loss": loss_value,
+                                "grad_norm": grad_value,
+                                "param_norm": matrix_param_norm(fixed_norm, trainable_weights),
+                                "learning_rate": lr,
+                            },
+                            step=step + 1,
+                        )
                 if (step + 1) % args.save_interval == 0 or step + 1 == args.steps_per_task:
                     save_training(adapter, optimizer, step + 1, signature, training_path)
 
