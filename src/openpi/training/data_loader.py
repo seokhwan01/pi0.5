@@ -14,6 +14,7 @@ import torch
 import openpi.models.model as _model
 import openpi.training.config as _config
 from openpi.training.droid_rlds_dataset import DroidRldsDataset
+from openpi.training.libero_er import ReplayBatchSampler
 import openpi.transforms as _transforms
 
 T_co = TypeVar("T_co", covariant=True)
@@ -154,12 +155,16 @@ def create_torch_dataset(
     data_config: _config.DataConfig,
     action_horizon: int,
     model_config: _model.BaseModelConfig,
+    *,
+    replay_indices: np.ndarray | None = None,
 ) -> Dataset:
     """Create a dataset for training."""
     repo_id = data_config.repo_id
 
     if repo_id is None:
         raise ValueError("Repo ID is not set. Cannot create dataset.")
+    if replay_indices is not None and (repo_id == "fake" or data_config.sample_indices_path is None):
+        raise ValueError("Replay requires a dataset with existing current-task sample indices")
 
     if repo_id == "fake":
         return FakeDataset(model_config, num_samples=1024)
@@ -198,6 +203,9 @@ def create_torch_dataset(
             raise ValueError(
                 "sample_indices is empty."
             )
+
+        if replay_indices is not None:
+            sample_indices = np.concatenate((sample_indices, replay_indices))
 
         if sample_indices.min() < 0:
             raise ValueError(
@@ -312,6 +320,8 @@ def create_data_loader(
     num_batches: int | None = None,
     skip_norm_stats: bool = False,
     framework: Literal["jax", "pytorch"] = "jax",
+    replay_indices: np.ndarray | None = None,
+    start_batch: int = 0,
 ) -> DataLoader[tuple[_model.Observation, _model.Actions]]:
     """Create a data loader for training.
 
@@ -322,9 +332,14 @@ def create_data_loader(
         num_batches: Determines the number of batches to return.
         skip_norm_stats: Whether to skip data normalization.
         framework: The framework to use ("jax" or "pytorch").
+        replay_indices: Prior-task sample IDs from the same underlying dataset.
+        start_batch: Number of balanced replay batches already consumed.
     """
     data_config = config.data.create(config.assets_dirs, config.model)
     logging.info(f"data_config: {data_config}")
+
+    if replay_indices is not None and (framework != "jax" or data_config.rlds_data_dir is not None):
+        raise ValueError("Balanced replay requires the JAX LeRobot data loader")
 
     if data_config.rlds_data_dir is not None:
         return create_rlds_data_loader(
@@ -349,6 +364,8 @@ def create_data_loader(
         seed=config.seed,
         skip_norm_stats=skip_norm_stats,
         framework=framework,
+        replay_indices=replay_indices,
+        start_batch=start_batch,
     )
 
 
@@ -365,6 +382,8 @@ def create_torch_data_loader(
     num_workers: int = 0,
     seed: int = 0,
     framework: str = "jax",
+    replay_indices: np.ndarray | None = None,
+    start_batch: int = 0,
 ) -> DataLoader[tuple[_model.Observation, _model.Actions]]:
     """Create a data loader for training.
 
@@ -383,7 +402,7 @@ def create_torch_data_loader(
             execute in the main process.
         seed: The seed to use for shuffling the data.
     """
-    dataset = create_torch_dataset(data_config, action_horizon, model_config)
+    dataset = create_torch_dataset(data_config, action_horizon, model_config, replay_indices=replay_indices)
     dataset = transform_dataset(dataset, data_config, skip_norm_stats=skip_norm_stats)
 
     # Use TorchDataLoader for both frameworks
@@ -405,6 +424,12 @@ def create_torch_data_loader(
     else:
         local_batch_size = batch_size // jax.process_count()
 
+    batch_sampler = None
+    if replay_indices is not None:
+        batch_sampler = ReplayBatchSampler(
+            len(dataset) - len(replay_indices), len(replay_indices), local_batch_size, seed, start_batch
+        )
+
     logging.info(f"local_batch_size: {local_batch_size}")
     data_loader = TorchDataLoader(
         dataset,
@@ -412,6 +437,7 @@ def create_torch_data_loader(
         sharding=None if framework == "pytorch" else sharding,
         shuffle=(sampler is None and shuffle),  # Don't shuffle if using sampler
         sampler=sampler,
+        batch_sampler=batch_sampler,
         num_batches=num_batches,
         num_workers=num_workers,
         seed=seed,
@@ -473,6 +499,7 @@ class TorchDataLoader:
         sharding: jax.sharding.Sharding | None = None,
         shuffle: bool = False,
         sampler: torch.utils.data.Sampler | None = None,
+        batch_sampler: ReplayBatchSampler | None = None,
         num_batches: int | None = None,
         num_workers: int = 0,
         seed: int = 0,
@@ -515,17 +542,24 @@ class TorchDataLoader:
 
         generator = torch.Generator()
         generator.manual_seed(seed)
+        batching = (
+            {"batch_sampler": batch_sampler}
+            if batch_sampler is not None
+            else {
+                "batch_size": local_batch_size,
+                "shuffle": sampler is None and shuffle,
+                "sampler": sampler,
+                "drop_last": True,
+            }
+        )
         self._data_loader = torch.utils.data.DataLoader(
             typing.cast(torch.utils.data.Dataset, dataset),
-            batch_size=local_batch_size,
-            shuffle=(sampler is None and shuffle),  # Don't shuffle if using sampler
-            sampler=sampler,
+            **batching,
             num_workers=num_workers,
             multiprocessing_context=mp_context,
             persistent_workers=num_workers > 0,
             collate_fn=_collate_fn,
             worker_init_fn=_worker_init_fn,
-            drop_last=True,
             generator=generator,
         )
 

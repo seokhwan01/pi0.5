@@ -217,7 +217,7 @@ def _trim_metrics_to_checkpoint(path: Path, completed_steps: int):
     tmp.replace(path)
 
 
-def main(config: _config.TrainConfig, *, metrics_path: Path | None = None):
+def main(config: _config.TrainConfig, *, metrics_path: Path | None = None, replay_indices: np.ndarray | None = None):
     init_logging()
     logging.info(f"Running on: {platform.node()}")
 
@@ -243,10 +243,14 @@ def main(config: _config.TrainConfig, *, metrics_path: Path | None = None):
     )
     init_wandb(config, resuming=resuming, enabled=config.wandb_enabled)
 
+    # Orbax checkpoint keys are the zero-based index of the last completed update.
+    start_batch = checkpoint_manager.latest_step() + 1 if resuming and replay_indices is not None else 0
     data_loader = _data_loader.create_data_loader(
         config,
         sharding=data_sharding,
         shuffle=True,
+        replay_indices=replay_indices,
+        start_batch=start_batch,
     )
     data_iter = iter(data_loader)
     batch = next(data_iter)

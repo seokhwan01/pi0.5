@@ -1,7 +1,8 @@
-"""Train the standard OpenPI Pi0.5 LoRA baseline, one LIBERO-10 task at a time."""
+"""Train Pi0.5 SeqLoRA or SeqLoRA with 2% experience replay on LIBERO-10."""
 
 import argparse
 import dataclasses
+import hashlib
 import json
 import logging
 import os
@@ -11,7 +12,10 @@ import subprocess
 import sys
 
 from filelock import FileLock
+import numpy as np
 
+from openpi.training.libero_er import REPLAY_SAMPLES_PER_TASK
+from openpi.training.libero_er import select_replay_indices
 from openpi.training.libero_inflora import load_plan
 
 CONFIG_NAME = "pi05_libero_seq_lora"
@@ -27,6 +31,11 @@ def parse_args():
     parser.add_argument("--checkpoint-base-dir", type=Path, default=Path("checkpoints"))
     parser.add_argument("--steps-per-task", type=int, default=10_000)
     parser.add_argument("--batch-size", type=int, default=1)
+    parser.add_argument(
+        "--replay-2pct",
+        action="store_true",
+        help="Store 100 samples per prior task; split the total batch evenly between current and replay.",
+    )
     parser.add_argument("--fsdp-devices", type=int, default=1)
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--save-interval", type=int, default=1000)
@@ -45,6 +54,8 @@ def parse_args():
         parser.error("--exp-name must be a single directory name")
     if min(args.steps_per_task, args.batch_size, args.fsdp_devices, args.save_interval) <= 0 or args.num_workers < 0:
         parser.error("step counts, batch size, and device count must be positive; workers must be nonnegative")
+    if args.replay_2pct and (args.batch_size % 2 or args.seed < 0):
+        parser.error("--replay-2pct requires an even total batch size and a nonnegative seed")
     if args.stage is not None and args.stage >= args.stop_after_tasks:
         parser.error("stage must precede --stop-after-tasks")
     args.plan = args.plan.resolve()
@@ -127,8 +138,18 @@ def train_stage(args, plan, run_dir):
     if not any(device.platform in ("gpu", "cuda", "rocm") for device in jax.devices()):
         raise RuntimeError("JAX did not detect a GPU. Check CUDA_VISIBLE_DEVICES and the JAX CUDA installation.")
     train_config = make_stage_config(args, plan, run_dir, args.stage)
+    replay_indices = None
+    if args.replay_2pct and args.stage > 0:
+        buffers = np.load(run_dir / "replay_indices.npy", allow_pickle=False)
+        replay_indices = buffers[: args.stage].reshape(-1)
+        logging.info(
+            "ER has %d prior samples; each batch uses %d current + %d replay",
+            len(replay_indices),
+            args.batch_size // 2,
+            args.batch_size // 2,
+        )
     logging.info("Starting stage %d for suite task %d", args.stage, plan["tasks"][args.stage]["suite_task_id"])
-    train.main(train_config, metrics_path=train_config.checkpoint_dir / "metrics.jsonl")
+    train.main(train_config, metrics_path=train_config.checkpoint_dir / "metrics.jsonl", replay_indices=replay_indices)
 
 
 def run_sequence(args, plan, plan_hash, run_dir):
@@ -144,11 +165,21 @@ def run_sequence(args, plan, plan_hash, run_dir):
     run_dir.parent.mkdir(parents=True, exist_ok=True)
     with FileLock(run_dir.parent / f".{run_dir.name}.lock", timeout=0):
         run_file = run_dir / "run.json"
+        replay_file = run_dir / "replay_indices.npy"
+        if not args.resume:
+            buffers = select_replay_indices(args.plan, plan["tasks"], args.seed) if args.replay_2pct else None
+            run_dir.mkdir()
+            if buffers is not None:
+                np.save(replay_file, buffers, allow_pickle=False)
+        if args.replay_2pct:
+            signature.update(
+                replay_samples_per_task=REPLAY_SAMPLES_PER_TASK,
+                replay_indices_sha256=hashlib.sha256(replay_file.read_bytes()).hexdigest(),
+            )
         if args.resume:
             if not run_file.is_file() or json.loads(run_file.read_text()) != signature:
                 raise ValueError(f"Cannot resume: settings or task plan do not match {run_file}")
         else:
-            run_dir.mkdir()
             write_json(run_file, signature)
 
         norm_dir = run_dir / "normalization" / ASSET_ID
@@ -168,6 +199,8 @@ def run_sequence(args, plan, plan_hash, run_dir):
                 "checkpoint_step": args.steps_per_task - 1,
                 "policy_config": CONFIG_NAME,
             }
+            if args.replay_2pct:
+                metadata["replay_samples"] = stage * REPLAY_SAMPLES_PER_TASK
             if marker.exists() and (
                 json.loads(marker.read_text()) != metadata or not checkpoint_is_complete(checkpoint)
             ):
