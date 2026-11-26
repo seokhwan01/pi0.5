@@ -1,6 +1,7 @@
 """Single-GPU Pi0.5 InfLoRA or KeepLoRA continual training on LIBERO-10."""
 
 import argparse
+import contextlib
 import dataclasses
 import json
 import logging
@@ -102,6 +103,42 @@ def atomic_torch_save(value, path):
     tmp.replace(path)
 
 
+@contextlib.contextmanager
+def wandb_task(args, task_dir, task):
+    enabled = args.wandb_enabled if args.wandb_enabled is not None else args.method == "keeplora"
+    if not enabled or os.environ.get("WANDB_MODE") == "disabled":
+        yield None
+        return
+
+    import wandb
+
+    run_name = task_dir.parent.name
+    id_path = task_dir / "wandb_id.txt"
+    resume = {"id": id_path.read_text().strip(), "resume": "allow"} if args.resume and id_path.is_file() else {}
+    with wandb.init(
+        project=os.environ.get("WANDB_PROJECT") or "openpi",
+        group=os.environ.get("WANDB_RUN_GROUP") or run_name,
+        name=f"{run_name}/{task_dir.name}",
+        config={
+            "method": args.method,
+            "suite": "libero_10",
+            "suite_task_id": task["suite_task_id"],
+            "rank": args.rank,
+            "batch_size": args.batch_size,
+            "steps_per_task": args.steps_per_task,
+            "stat_batches": args.stat_batches,
+            "learning_rate": args.lr,
+            "weight_energy": args.weight_energy,
+            "seed": args.seed,
+        },
+        **resume,
+    ) as run:
+        tmp_path = id_path.with_suffix(".tmp")
+        tmp_path.write_text(run.id + "\n")
+        tmp_path.replace(id_path)
+        yield run
+
+
 def save_training(adapter, optimizer, step, signature, path):
     atomic_torch_save(
         {
@@ -159,12 +196,17 @@ def main(args):
     if not source.is_file():
         raise FileNotFoundError(f"Pi0.5 base model.safetensors missing: {source}")
     output = Path(args.output).expanduser().resolve()
-    signature = {
-        key: value
-        for key, value in vars(args).items()
-        if key
-        not in ("resume", "stop_after_tasks", "check_environment", "output", "num_workers", "method", "weight_energy")
+    runtime_args = {
+        "resume",
+        "stop_after_tasks",
+        "check_environment",
+        "output",
+        "num_workers",
+        "method",
+        "weight_energy",
+        "wandb_enabled",
     }
+    signature = {key: value for key, value in vars(args).items() if key not in runtime_args}
     if use_keep_lora:
         signature.update(method=args.method, weight_energy=args.weight_energy)
     signature.update(plan_hash=plan_hash, base_weights=str(source), plan=str(plan_path))
@@ -295,39 +337,48 @@ def main(args):
             save_training(adapter, optimizer, 0, signature, training_path)
         model.train()
         loader = make_loader(dataset, args, start_step, args.steps_per_task, args.seed + position * 100003 + 1)
-        for step, batch in enumerate(loader, start=start_step):
-            warmup = min(args.warmup_steps, args.steps_per_task)
-            if step < warmup:
-                lr = args.lr * (step + 1) / warmup
-            else:
-                fraction = (step - warmup) / max(1, args.steps_per_task - warmup)
-                lr = args.lr * (0.1 + 0.9 * (1 + math.cos(math.pi * fraction)) / 2)
-            for group in optimizer.param_groups:
-                group["lr"] = lr
-            obs, actions = observation_from_batch(batch, device)
-            optimizer.zero_grad(set_to_none=True)
-            loss = model(obs, actions).mean()
-            if not torch.isfinite(loss):
-                raise FloatingPointError(f"Non-finite loss at task {position}, step {step}")
-            loss.backward()
-            grad_norm = torch.nn.utils.clip_grad_norm_(adapter.parameters(), 1.0, error_if_nonfinite=True)
-            if step == start_step:
-                if not torch.isfinite(grad_norm) or grad_norm == 0:
-                    raise RuntimeError("No nonzero LoRA B gradients")
-                if use_keep_lora:
-                    active_stacks = {
-                        transformer_stack(name)
-                        for name, layer in adapter.projections()
-                        if layer.lora_B.grad is not None and torch.count_nonzero(layer.lora_B.grad)
-                    }
-                    logging.info("Nonzero KeepLoRA B gradients in: %s", ", ".join(sorted(active_stacks)))
-            optimizer.step()
-            if step % 10 == 0:
-                logging.info(
-                    "task=%d step=%d loss=%.6f grad=%.5f lr=%.3g", position, step + 1, loss.item(), grad_norm, lr
-                )
-            if (step + 1) % args.save_interval == 0 or step + 1 == args.steps_per_task:
-                save_training(adapter, optimizer, step + 1, signature, training_path)
+        with wandb_task(args, task_dir, task) as run:
+            for step, batch in enumerate(loader, start=start_step):
+                warmup = min(args.warmup_steps, args.steps_per_task)
+                if step < warmup:
+                    lr = args.lr * (step + 1) / warmup
+                else:
+                    fraction = (step - warmup) / max(1, args.steps_per_task - warmup)
+                    lr = args.lr * (0.1 + 0.9 * (1 + math.cos(math.pi * fraction)) / 2)
+                for group in optimizer.param_groups:
+                    group["lr"] = lr
+                obs, actions = observation_from_batch(batch, device)
+                optimizer.zero_grad(set_to_none=True)
+                loss = model(obs, actions).mean()
+                if not torch.isfinite(loss):
+                    raise FloatingPointError(f"Non-finite loss at task {position}, step {step}")
+                loss.backward()
+                grad_norm = torch.nn.utils.clip_grad_norm_(adapter.parameters(), 1.0, error_if_nonfinite=True)
+                if step == start_step:
+                    if not torch.isfinite(grad_norm) or grad_norm == 0:
+                        raise RuntimeError("No nonzero LoRA B gradients")
+                    if use_keep_lora:
+                        active_stacks = {
+                            transformer_stack(name)
+                            for name, layer in adapter.projections()
+                            if layer.lora_B.grad is not None and torch.count_nonzero(layer.lora_B.grad)
+                        }
+                        logging.info("Nonzero KeepLoRA B gradients in: %s", ", ".join(sorted(active_stacks)))
+                optimizer.step()
+                if step % 10 == 0 or step + 1 == args.steps_per_task:
+                    loss_value, grad_value = loss.item(), grad_norm.item()
+                    logging.info(
+                        "task=%d step=%d loss=%.6f grad=%.5f lr=%.3g",
+                        position,
+                        step + 1,
+                        loss_value,
+                        grad_value,
+                        lr,
+                    )
+                    if run is not None:
+                        run.log({"loss": loss_value, "grad_norm": grad_value, "learning_rate": lr}, step=step + 1)
+                if (step + 1) % args.save_interval == 0 or step + 1 == args.steps_per_task:
+                    save_training(adapter, optimizer, step + 1, signature, training_path)
 
         threshold = args.threshold_start + (args.threshold_end - args.threshold_start) * position / 10
         if use_keep_lora:
@@ -388,6 +439,12 @@ def parser():
     p.add_argument("--cpu-threads", type=int, default=8)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--stop-after-tasks", type=int, default=10)
+    p.add_argument(
+        "--wandb-enabled",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Sync training metrics to Weights & Biases (enabled by default for KeepLoRA).",
+    )
     p.add_argument("--resume", action="store_true")
     p.add_argument("--check-environment", action="store_true")
     return p

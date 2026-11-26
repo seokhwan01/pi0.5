@@ -53,7 +53,7 @@ def init_logging():
 
 
 def init_wandb(config: _config.TrainConfig, *, resuming: bool, log_code: bool = False, enabled: bool = True):
-    if not enabled:
+    if not enabled or os.environ.get("WANDB_MODE") == "disabled":
         wandb.init(mode="disabled")
         return
 
@@ -61,9 +61,9 @@ def init_wandb(config: _config.TrainConfig, *, resuming: bool, log_code: bool = 
     if not ckpt_dir.exists():
         raise FileNotFoundError(f"Checkpoint directory {ckpt_dir} does not exist.")
     wandb_id_path = ckpt_dir / "wandb_id.txt"
-    if resuming and wandb_id_path.is_file():
+    if (resuming or config.resume) and wandb_id_path.is_file():
         run_id = wandb_id_path.read_text().strip()
-        wandb.init(id=run_id, resume="must", project=config.project_name)
+        wandb.init(id=run_id, resume="allow", project=config.project_name)
     else:
         wandb.init(
             name=config.exp_name,

@@ -33,7 +33,12 @@ def parse_args():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--stop-after-tasks", type=int, choices=range(1, 11), default=10)
     parser.add_argument("--resume", action="store_true")
-    parser.add_argument("--wandb-enabled", action="store_true", help="Also sync training metrics to Weights & Biases.")
+    parser.add_argument(
+        "--wandb-enabled",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Sync training metrics to Weights & Biases (enabled by default).",
+    )
     parser.add_argument("--stage", type=int, choices=range(10), help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.exp_name in ("", ".", "..") or Path(args.exp_name).name != args.exp_name:
