@@ -50,7 +50,7 @@ CUDA_VISIBLE_DEVICES=0 uv run --no-sync scripts/train_libero10_keeplora.py \
 
 ## 5. 비전 InfLoRA 전체 학습과 재시작
 
-본 학습은 별도 출력 폴더를 사용합니다. 아래 명령은 벤치마크 기본 순서로 10개 태스크를 학습합니다. 기본 LoRA rank는 10이고, 학습률은 `5e-4`입니다. 태스크당 스텝 수와 배치 크기는 서버 자원과 rollout 결과를 보고 조절합니다.
+본 학습은 별도 출력 폴더를 사용합니다. 아래 명령은 벤치마크 기본 순서로 10개 태스크를 학습합니다. 기본 LoRA rank는 10입니다. 새 KeepLoRA 실행은 SeqLoRA와 같은 학습률 스케줄을 사용합니다. 각 태스크에서 1,000스텝 동안 최대 학습률 `2.5e-5`까지 올리고, 30,000스텝을 기준으로 `2.5e-6`까지 코사인 감쇠합니다. 기존 실행을 `--resume`으로 재개하면 당시 스케줄을 사용합니다. 태스크당 스텝 수와 배치 크기는 서버 자원과 rollout 결과를 보고 조절합니다.
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 uv run --no-sync scripts/train_libero10_keeplora.py \

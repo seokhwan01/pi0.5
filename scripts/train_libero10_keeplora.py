@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import random
 import shutil
+import time
 
 # JAX is used for transforms/tree utilities only; reserve GPU memory for PyTorch.
 os.environ.setdefault("JAX_PLATFORMS", "cpu")
@@ -19,6 +20,7 @@ import jax
 import numpy as np
 import safetensors.torch
 import torch
+import tqdm_loggable.auto as tqdm
 
 from openpi.models_pytorch.attention_lora import VisionInfLoRA
 from openpi.training.libero_cl import StepBatchSampler
@@ -139,6 +141,20 @@ def wandb_task(args, task_dir, task):
         yield run
 
 
+def log_camera_views(run, batch, step):
+    import wandb
+
+    images = batch["image"]
+    masks = batch["image_mask"]
+    previews = []
+    for index in range(min(5, len(next(iter(images.values()))))):
+        views = [image[index].numpy() for name, image in images.items() if masks[name][index]]
+        if views:
+            previews.append(wandb.Image(np.concatenate(views, axis=1)))
+    if previews:
+        run.log({"camera_views": previews}, step=max(step, run.step))
+
+
 @torch.no_grad()
 def split_matrix_norm(model):
     """Cache the fixed part of the OpenPI-style matrix parameter norm for this task."""
@@ -180,6 +196,32 @@ def save_training(adapter, optimizer, step, signature, path):
     )
 
 
+def resolve_lr_schedule(args, previous_signature):
+    from openpi.training import config
+    from openpi.training import optimizer as optimizer_config
+
+    if previous_signature is not None:
+        saved_schedule = previous_signature.get("lr_schedule")
+        schedule = optimizer_config.CosineDecaySchedule(**saved_schedule) if saved_schedule is not None else None
+        default_lr, default_warmup = previous_signature["lr"], previous_signature["warmup_steps"]
+    elif args.method == "keeplora":
+        schedule = config.get_config("pi05_libero_seq_lora").lr_schedule
+        default_lr, default_warmup = schedule.peak_lr, schedule.warmup_steps
+    else:
+        schedule = None
+        default_lr, default_warmup = 5e-4, 100
+
+    args.lr = default_lr if args.lr is None else args.lr
+    args.warmup_steps = default_warmup if args.warmup_steps is None else args.warmup_steps
+    if args.lr <= 0 or args.warmup_steps < 0:
+        raise ValueError("Require lr > 0 and warmup-steps >= 0")
+    if schedule is not None:
+        if args.warmup_steps >= schedule.decay_steps:
+            raise ValueError("warmup-steps must be smaller than the learning rate schedule's decay_steps")
+        return dataclasses.replace(schedule, peak_lr=args.lr, warmup_steps=args.warmup_steps)
+    return None
+
+
 def main(args):
     report = environment_report()
     print(json.dumps(report, indent=2))
@@ -202,8 +244,8 @@ def main(args):
         raise ValueError("stop-after-tasks must be 1..10 and num-workers must be nonnegative")
     if not 0 < args.threshold_start <= args.threshold_end <= 1:
         raise ValueError("Require 0 < threshold-start <= threshold-end <= 1")
-    if args.threshold_start == 1 or args.lr <= 0 or args.warmup_steps < 0:
-        raise ValueError("threshold-start must be < 1, lr > 0, warmup-steps >= 0")
+    if args.threshold_start == 1:
+        raise ValueError("threshold-start must be < 1")
     use_keep_lora = args.method == "keeplora"
     if use_keep_lora:
         from openpi.models_pytorch.keep_lora import KeepLoRA
@@ -223,6 +265,15 @@ def main(args):
     if not source.is_file():
         raise FileNotFoundError(f"Pi0.5 base model.safetensors missing: {source}")
     output = Path(args.output).expanduser().resolve()
+    run_path = output / "run.json"
+    if output.exists() and not args.resume:
+        raise FileExistsError(f"Output exists; use --resume or a new output path: {output}")
+    previous_signature = None
+    if args.resume:
+        if not run_path.is_file():
+            raise FileNotFoundError("No run.json found to resume")
+        previous_signature = json.loads(run_path.read_text())
+    lr_schedule = resolve_lr_schedule(args, previous_signature)
     runtime_args = {
         "resume",
         "stop_after_tasks",
@@ -236,17 +287,14 @@ def main(args):
     signature = {key: value for key, value in vars(args).items() if key not in runtime_args}
     if use_keep_lora:
         signature.update(method=args.method, weight_energy=args.weight_energy)
+    if lr_schedule is not None:
+        signature["lr_schedule"] = dataclasses.asdict(lr_schedule)
     signature.update(plan_hash=plan_hash, base_weights=str(source), plan=str(plan_path))
-    if output.exists() and not args.resume:
-        raise FileExistsError(f"Output exists; use --resume or a new output path: {output}")
-    if args.resume:
-        if not (output / "run.json").is_file():
-            raise FileNotFoundError("No run.json found to resume")
-        if json.loads((output / "run.json").read_text()) != signature:
-            raise ValueError("Resume settings or task plan differ from the original run")
+    if args.resume and previous_signature != signature:
+        raise ValueError("Resume settings or task plan differ from the original run")
     output.mkdir(parents=True, exist_ok=True)
     if not args.resume:
-        (output / "run.json").write_text(json.dumps(signature, indent=2) + "\n")
+        run_path.write_text(json.dumps(signature, indent=2) + "\n")
 
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -301,6 +349,13 @@ def main(args):
         logging.info("Requested tasks are already complete")
         return
 
+    learning_rates = None
+    warmup = min(args.warmup_steps, args.steps_per_task)
+    if lr_schedule is not None:
+        logging.info("Learning rate schedule: %s", lr_schedule)
+        # Compute the shared Optax schedule once on CPU for use by the PyTorch optimizer.
+        learning_rates = np.asarray(jax.vmap(lr_schedule.create())(jax.numpy.arange(args.steps_per_task)))
+
     if start_task:
         gpm_state = torch.load(source.with_name("gpm.pt"), map_location="cpu", weights_only=True)
 
@@ -319,6 +374,7 @@ def main(args):
             )
 
     for position in range(start_task, args.stop_after_tasks):
+        task_started = time.monotonic()
         task = plan["tasks"][position]
         task_dir = output / f"task_{position:02d}"
         task_dir.mkdir(exist_ok=True)
@@ -364,12 +420,25 @@ def main(args):
             save_training(adapter, optimizer, 0, signature, training_path)
         model.train()
         loader = make_loader(dataset, args, start_step, args.steps_per_task, args.seed + position * 100003 + 1)
-        with wandb_task(args, task_dir, task) as run:
+        with (
+            wandb_task(args, task_dir, task) as run,
+            tqdm.tqdm(
+                loader,
+                desc=f"task_{position:02d}",
+                initial=start_step,
+                total=args.steps_per_task,
+                unit="step",
+                dynamic_ncols=True,
+            ) as pbar,
+        ):
             if run is not None:
                 fixed_norm, trainable_weights = split_matrix_norm(model)
-            for step, batch in enumerate(loader, start=start_step):
-                warmup = min(args.warmup_steps, args.steps_per_task)
-                if step < warmup:
+            for step, batch in enumerate(pbar, start=start_step):
+                if run is not None and step == start_step and run.summary.get("camera_views") is None:
+                    log_camera_views(run, batch, step)
+                if learning_rates is not None:
+                    lr = float(learning_rates[step])
+                elif step < warmup:
                     lr = args.lr * (step + 1) / warmup
                 else:
                     fraction = (step - warmup) / max(1, args.steps_per_task - warmup)
@@ -447,7 +516,10 @@ def main(args):
         marker.write_text(json.dumps(metadata, indent=2) + "\n")
         marker.replace(task_dir / "completed.json")
         source = task_dir / "model.safetensors"
-        logging.info("Completed task %d. Standard policy checkpoint: %s", position, task_dir)
+        elapsed = tqdm.tqdm.format_interval(time.monotonic() - task_started)
+        logging.info(
+            "Completed task %d. Task time this session: %s. Standard policy checkpoint: %s", position, elapsed, task_dir
+        )
     logging.info(
         "Finished %d tasks. Run LIBERO rollouts separately; action loss is not a success-rate evaluation.",
         args.stop_after_tasks,
@@ -467,8 +539,8 @@ def parser():
     p.add_argument("--steps-per-task", type=int, default=5000)
     p.add_argument("--batch-size", type=int, default=1)
     p.add_argument("--stat-batches", type=int, default=128)
-    p.add_argument("--lr", type=float, default=5e-4)
-    p.add_argument("--warmup-steps", type=int, default=100)
+    p.add_argument("--lr", type=float, help="Override the peak learning rate")
+    p.add_argument("--warmup-steps", type=int, help="Override the learning rate warmup steps")
     p.add_argument("--threshold-start", type=float, default=0.95)
     p.add_argument("--threshold-end", type=float, default=1.0)
     p.add_argument("--save-interval", type=int, default=500)
