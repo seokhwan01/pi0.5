@@ -779,11 +779,13 @@ _CONFIGS = [
             base_config=DataConfig(prompt_from_task=True),
             extra_delta_transform=False,
         ),
+
         weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
         freeze_filter=pi0_config.Pi0Config(
             paligemma_variant="gemma_2b_lora",
             action_expert_variant="gemma_300m_lora",
         ).get_freeze_filter(),
+
         lr_schedule=_optimizer.CosineDecaySchedule(
             warmup_steps=1_000,
             peak_lr=2.5e-5,
@@ -796,7 +798,6 @@ _CONFIGS = [
         batch_size=1,
         num_workers=0,
         keep_period=None,
-        wandb_enabled=False,
     ),
     #
     # Fine-tuning Aloha configs.

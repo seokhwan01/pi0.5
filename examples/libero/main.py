@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import collections
+import contextlib
 import dataclasses
 import json
 import logging
 import math
+import os
 import pathlib
+import sys
 
 import imageio
 from libero.libero import benchmark
@@ -47,11 +50,58 @@ class Args:
     #################################################################################################################
     video_out_path: str = "data/libero/videos"  # Path to save videos
     save_videos: bool = True  # Disable for large batches of continual-learning rollouts
+    live_preview: bool = False  # Show the base and wrist cameras in a desktop window
 
     seed: int = 7  # Random Seed (for reproducibility)
 
 
+@contextlib.contextmanager
+def _live_preview():
+    if sys.platform.startswith("linux") and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        raise RuntimeError("Live preview needs a desktop display. Disable --args.live-preview for headless evaluation.")
+
+    import cv2
+
+    title = "LIBERO live preview   (Q or Esc to hide)"
+    cv2.namedWindow(title, cv2.WINDOW_NORMAL)
+    cv2.resizeWindow(title, 896, 448)
+    visible = True
+
+    def close():
+        nonlocal visible
+        if visible:
+            visible = False
+            with contextlib.suppress(cv2.error):
+                cv2.destroyWindow(title)
+
+    def show(base_image, wrist_image):
+        if not visible:
+            return
+        image = np.concatenate((base_image, wrist_image), axis=1)
+        cv2.imshow(title, cv2.cvtColor(image, cv2.COLOR_RGB2BGR))
+        key = cv2.waitKey(1) & 0xFF
+        if key in (ord("q"), ord("Q"), 27):
+            close()
+            return
+        try:
+            if cv2.getWindowProperty(title, cv2.WND_PROP_VISIBLE) < 1:
+                close()
+        except cv2.error:
+            close()
+
+    try:
+        yield show
+    finally:
+        close()
+
+
 def eval_libero(args: Args) -> None:
+    preview_context = _live_preview() if args.live_preview else contextlib.nullcontext()
+    with preview_context as preview:
+        _eval_libero(args, preview)
+
+
+def _eval_libero(args: Args, preview) -> None:
     # Set random seed
     np.random.seed(args.seed)
 
@@ -138,6 +188,8 @@ def eval_libero(args: Args) -> None:
 
                     if args.save_videos:
                         replay_images.append(img)
+                    if preview is not None:
+                        preview(img, wrist_img)
 
                     if not action_plan:
                         # Finished executing previous action chunk -- compute new chunk
