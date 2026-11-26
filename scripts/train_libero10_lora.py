@@ -14,9 +14,9 @@ import sys
 from filelock import FileLock
 import numpy as np
 
+from openpi.training.libero_cl import load_plan
 from openpi.training.libero_er import REPLAY_SAMPLES_PER_TASK
 from openpi.training.libero_er import select_replay_indices
-from openpi.training.libero_inflora import load_plan
 
 CONFIG_NAME = "pi05_libero_seq_lora"
 ASSET_ID = "physical-intelligence/libero"

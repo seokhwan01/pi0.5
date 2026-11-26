@@ -1,4 +1,4 @@
-# Pi0.5 비전 InfLoRA로 LIBERO-10 순차 학습하기
+# Pi0.5 LIBERO-10 준비와 순차 학습
 
 Pi0.5 기본 체크포인트에서 시작해 LIBERO-10의 태스크를 하나씩 학습합니다. DualGPM으로 SigLIP attention의 K/V LoRA A를 설정하고 고정합니다. 기존 Pi0.5 action loss로 현재 태스크의 LoRA B만 학습합니다. 태스크마다 누적된 모델을 표준 OpenPI PyTorch 체크포인트로 저장하고, 다음 태스크에 사용할 DualGPM 상태도 함께 저장합니다.
 
@@ -10,7 +10,7 @@ Pi0.5 기본 체크포인트에서 시작해 LIBERO-10의 태스크를 하나씩
 git submodule update --init --recursive
 GIT_LFS_SKIP_SMUDGE=1 uv sync --frozen --link-mode copy
 cp -r src/openpi/models_pytorch/transformers_replace/. .venv/lib/python3.11/site-packages/transformers/
-uv run --no-sync scripts/train_libero10_inflora.py --check-environment
+uv run --no-sync scripts/train_libero10_keeplora.py --check-environment
 ```
 
 환경 점검 출력에서 `cuda`, `bfloat16`, `transformers_replace`가 모두 `true`인지 확인합니다.
@@ -33,26 +33,28 @@ JAX_PLATFORMS=cpu uv run --no-sync examples/convert_jax_model_to_pytorch.py \
 ```bash
 uv run --no-sync huggingface-cli download physical-intelligence/libero \
   --repo-type dataset --local-dir data/openpi_libero
-uv run --no-sync scripts/prepare_libero10_inflora.py \
+uv run --no-sync scripts/prepare_libero10.py \
   --data-root data/openpi_libero --output data/libero10_plan
 ```
 
-## 4. 두 태스크로 실행 점검
+## 4. 비전 InfLoRA 실행 점검
 
 두 태스크에서 각각 2스텝씩 실행해 첫 태스크 학습과 두 번째 태스크에서 DualGPM 기저를 불러오는 흐름을 확인합니다. 이 단계의 스텝 수는 실행 점검용입니다.
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 uv run --no-sync scripts/train_libero10_inflora.py \
+CUDA_VISIBLE_DEVICES=0 uv run --no-sync scripts/train_libero10_keeplora.py \
+  --method inflora \
   --plan data/libero10_plan/plan.json --base-weights checkpoints/pi05_base_pytorch \
   --output checkpoints/libero10_smoke --stop-after-tasks 2 --steps-per-task 2 --stat-batches 2
 ```
 
-## 5. 전체 학습과 재시작
+## 5. 비전 InfLoRA 전체 학습과 재시작
 
 본 학습은 별도 출력 폴더를 사용합니다. 아래 명령은 벤치마크 기본 순서로 10개 태스크를 학습합니다. 기본 LoRA rank는 10이고, 학습률은 `5e-4`입니다. 태스크당 스텝 수와 배치 크기는 서버 자원과 rollout 결과를 보고 조절합니다.
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 uv run --no-sync scripts/train_libero10_inflora.py \
+CUDA_VISIBLE_DEVICES=0 uv run --no-sync scripts/train_libero10_keeplora.py \
+  --method inflora \
   --plan data/libero10_plan/plan.json --base-weights checkpoints/pi05_base_pytorch \
   --output checkpoints/libero10_inflora --steps-per-task 5000 --batch-size 1
 ```

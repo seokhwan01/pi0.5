@@ -1,9 +1,9 @@
 import numpy as np
 import pytest
 
-from openpi.training.libero_inflora import StepBatchSampler
-from openpi.training.libero_inflora import canonical_instruction
-from openpi.training.libero_inflora import resolve_task_ids
+from openpi.training.libero_cl import StepBatchSampler
+from openpi.training.libero_cl import canonical_instruction
+from openpi.training.libero_cl import resolve_task_ids
 
 
 def test_suite_ids_are_not_assumed_to_equal_dataset_ids():

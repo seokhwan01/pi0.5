@@ -9,8 +9,8 @@ from torch import nn
 from transformers import SiglipVisionConfig
 from transformers import SiglipVisionModel
 
-from openpi.models_pytorch.vision_inflora import DualGPM
-from openpi.models_pytorch.vision_inflora import VisionInfLoRA
+from openpi.models_pytorch.attention_lora import DualGPM
+from openpi.models_pytorch.attention_lora import VisionInfLoRA
 
 
 def tiny_model():

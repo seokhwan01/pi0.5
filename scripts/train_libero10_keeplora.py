@@ -1,4 +1,4 @@
-"""Single-GPU Pi0.5 InfLoRA or KeepLoRA continual training on LIBERO-10."""
+"""Single-GPU Pi0.5 KeepLoRA continual training on LIBERO-10."""
 
 import argparse
 import contextlib
@@ -20,9 +20,9 @@ import numpy as np
 import safetensors.torch
 import torch
 
-from openpi.models_pytorch.vision_inflora import VisionInfLoRA
-from openpi.training.libero_inflora import StepBatchSampler
-from openpi.training.libero_inflora import load_plan
+from openpi.models_pytorch.attention_lora import VisionInfLoRA
+from openpi.training.libero_cl import StepBatchSampler
+from openpi.training.libero_cl import load_plan
 
 
 def environment_report():
@@ -459,7 +459,7 @@ def parser():
     p.add_argument("--plan")
     p.add_argument("--base-weights")
     p.add_argument("--output")
-    p.add_argument("--method", choices=("inflora", "keeplora"), default="inflora")
+    p.add_argument("--method", choices=("keeplora", "inflora"), default="keeplora")
     p.add_argument("--rank", type=int, default=10)
     p.add_argument(
         "--weight-energy", type=float, help="Pretrained weight energy to protect for KeepLoRA (default: 0.85)"

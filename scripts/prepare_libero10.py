@@ -10,8 +10,8 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from openpi.shared import normalize
-from openpi.training.libero_inflora import resolve_task_ids
-from openpi.training.libero_inflora import suite_task_names
+from openpi.training.libero_cl import resolve_task_ids
+from openpi.training.libero_cl import suite_task_names
 
 
 def prepare(data_root, output, repo_id, task_order):

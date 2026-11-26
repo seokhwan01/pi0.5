@@ -318,7 +318,7 @@ With torch.compile, inference speed is comparable between JAX and PyTorch.
 
 ### 공통 준비
 
-환경 설치와 LIBERO-10 계획 파일 생성은 준비 안내의 1절과 3절을 따릅니다. KeepLoRA는 준비 안내 2절대로 기본 모델을 PyTorch로 변환해야 합니다. `data/libero10_plan/plan.json`과 `checkpoints/pi05_base_pytorch/model.safetensors`가 이미 있으면 해당 파일을 재사용합니다. 두 JAX 실험은 `pi05_base`의 JAX 가중치를 기본으로 불러옵니다. [환경·데이터 준비 안내](docs/libero10_inflora.md)
+환경 설치와 LIBERO-10 계획 파일 생성은 준비 안내의 1절과 3절을 따릅니다. KeepLoRA는 준비 안내 2절대로 기본 모델을 PyTorch로 변환해야 합니다. `data/libero10_plan/plan.json`과 `checkpoints/pi05_base_pytorch/model.safetensors`가 이미 있으면 해당 파일을 재사용합니다. 두 JAX 실험은 `pi05_base`의 JAX 가중치를 기본으로 불러옵니다. [환경·데이터 준비 안내](docs/libero10_training.md)
 
 ### 1. 일반 SeqLoRA
 
@@ -334,8 +334,8 @@ CUDA_VISIBLE_DEVICES=6,7 XLA_PYTHON_CLIENT_MEM_FRACTION=0.95 \
 SigLIP 27개, Gemma 18개, Action Expert 18개 블록의 Attention K/V에 적용합니다. 각 태스크 시작 시 행동 예측 손실의 gradient에서 사전학습 가중치와 이전 태스크 activation의 주요 방향을 제거합니다. 투영한 gradient로 LoRA를 초기화하고 입력 쪽 `lora_A`를 고정한 채 `lora_B`를 학습합니다. bfloat16을 지원하는 CUDA GPU 한 장을 사용합니다. [KeepLoRA 논문](https://arxiv.org/abs/2601.19659)
 
 ```bash
-CUDA_VISIBLE_DEVICES=7 uv run --no-sync scripts/train_libero10_inflora.py \
-  --method keeplora --rank 10 --batch-size 1 \
+CUDA_VISIBLE_DEVICES=7 uv run --no-sync scripts/train_libero10_keeplora.py \
+  --rank 10 --batch-size 1 \
   --plan data/libero10_plan/plan.json \
   --base-weights checkpoints/pi05_base_pytorch \
   --output checkpoints/libero10_keeplora_5tasks \
@@ -345,8 +345,8 @@ CUDA_VISIBLE_DEVICES=7 uv run --no-sync scripts/train_libero10_inflora.py \
 `--stat-batches`는 태스크 시작 시 gradient를 구할 배치 수와 태스크 종료 후 activation을 수집할 배치 수입니다. 정규화에는 계획 파일 옆의 `norm_stats.json`을 사용합니다. 실행만 점검하려면 별도 출력 폴더에서 처음 두 태스크를 각각 2스텝씩 돌립니다.
 
 ```bash
-CUDA_VISIBLE_DEVICES=7 uv run --no-sync scripts/train_libero10_inflora.py \
-  --method keeplora --rank 10 --batch-size 1 \
+CUDA_VISIBLE_DEVICES=7 uv run --no-sync scripts/train_libero10_keeplora.py \
+  --rank 10 --batch-size 1 \
   --plan data/libero10_plan/plan.json \
   --base-weights checkpoints/pi05_base_pytorch \
   --output checkpoints/libero10_keeplora_smoke \

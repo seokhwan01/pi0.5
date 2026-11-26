@@ -5,9 +5,9 @@ import contextlib
 import torch
 from torch.nn import functional as F  # noqa: N812
 
+from openpi.models_pytorch.attention_lora import InfLoRALinear
+from openpi.models_pytorch.attention_lora import VisionInfLoRA
 from openpi.models_pytorch.preprocessing_pytorch import IMAGE_KEYS
-from openpi.models_pytorch.vision_inflora import InfLoRALinear
-from openpi.models_pytorch.vision_inflora import VisionInfLoRA
 
 
 class KeepLoRALinear(InfLoRALinear):
