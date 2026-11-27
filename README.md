@@ -361,14 +361,14 @@ CUDA_VISIBLE_DEVICES=7 uv run --no-sync scripts/train_libero10_keeplora.py \
 SigLIP·Gemma·Action Expert의 Attention K/V에 적용합니다. 각 태스크 시작 시 입력 activation과 이전 태스크의 DualGPM 보호 공간으로 `lora_A`를 초기화해 고정하고, `lora_B`를 학습합니다. 기존 비전 InfLoRA와 같은 기본 배치 1, rank 10, 통계 128배치, 최대 LR `5e-4`, warmup 100스텝을 사용합니다. W&B는 KeepLoRA와 같은 주기로 학습 지표와 카메라 이미지를 기록합니다.
 
 ```bash
-CUDA_VISIBLE_DEVICES=7 uv run --no-sync scripts/train_libero10_keeplora.py \
-  --method inflora --plan data/libero10_plan/plan.json \
+CUDA_VISIBLE_DEVICES=7 uv run --no-sync scripts/train_libero10_inflora.py \
+  --plan data/libero10_plan/plan.json \
   --base-weights checkpoints/pi05_base_pytorch \
   --output checkpoints/libero10_inflora_all_5tasks \
   --stop-after-tasks 5 --steps-per-task 10000
 ```
 
-새 실행에서 SigLIP K/V에만 적용하려면 `--inflora-targets vision`을 추가합니다. 기존 실행은 `--resume`으로 이어갈 때 저장된 적용 범위를 사용합니다.
+새 실행에서 SigLIP K/V에만 적용하려면 `--inflora-targets vision`을 추가합니다. 기존 InfLoRA 실험을 이어서 학습하려면 `train_libero10_inflora.py`에 같은 출력 경로와 `--resume`을 지정합니다. 저장된 적용 범위가 복원됩니다.
 
 ### 4. SeqLoRA + 2% ER
 

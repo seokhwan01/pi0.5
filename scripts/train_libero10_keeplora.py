@@ -1,4 +1,4 @@
-"""Single-GPU Pi0.5 KeepLoRA or InfLoRA continual training on LIBERO-10."""
+"""Single-GPU Pi0.5 KeepLoRA continual training on LIBERO-10."""
 
 import argparse
 import contextlib
@@ -22,9 +22,8 @@ import safetensors.torch
 import torch
 import tqdm_loggable.auto as tqdm
 
-from openpi.models_pytorch.attention_lora import Pi05InfLoRA
-from openpi.models_pytorch.attention_lora import VisionInfLoRA
 from openpi.models_pytorch.attention_lora import transformer_stack
+from openpi.models_pytorch.keep_lora import KeepLoRA
 from openpi.training.libero_cl import StepBatchSampler
 from openpi.training.libero_cl import load_plan
 
@@ -69,29 +68,13 @@ def observation_from_batch(batch, device):
 
 
 def collect_statistics(model, adapter, dataset, args, seed, device):
-    from openpi.models_pytorch.preprocessing_pytorch import preprocess_observation_pytorch
-
     model.eval()
-    full_model = isinstance(adapter, Pi05InfLoRA)
     # The full-model pass samples action noise and time. Keep statistics out of the training RNG stream.
-    rng_context = (
-        torch.random.fork_rng(devices=[device] if device.type == "cuda" else [])
-        if full_model
-        else contextlib.nullcontext()
-    )
-    with rng_context, adapter.collect():
+    with torch.random.fork_rng(devices=[device] if device.type == "cuda" else []), adapter.collect():
         for batch in make_loader(dataset, args, 0, args.stat_batches, seed):
             obs, actions = observation_from_batch(batch, device)
-            if full_model:
-                adapter.set_observation_masks(obs)
-                model(obs, actions, preprocess_train=False)
-                continue
-            obs = preprocess_observation_pytorch(obs, train=False)
-            for name, image in obs.images.items():
-                # Do not let padded cameras (right wrist for LIBERO) enter GPM.
-                valid = obs.image_masks[name].bool()
-                if valid.any():
-                    model.paligemma_with_expert.embed_image(image[valid])
+            adapter.set_observation_masks(obs)
+            model(obs, actions, preprocess_train=False)
 
 
 def keep_lora_losses(model, dataset, args, seed, device):
@@ -133,7 +116,6 @@ def wandb_task(args, task_dir, task):
             "learning_rate": args.lr,
             "weight_energy": args.weight_energy,
             "seed": args.seed,
-            "inflora_targets": args.inflora_targets,
         },
         **resume,
     ) as run:
@@ -243,19 +225,8 @@ def main(args):
         raise ValueError("Require 0 < threshold-start <= threshold-end <= 1")
     if args.threshold_start == 1:
         raise ValueError("threshold-start must be < 1")
-    use_keep_lora = args.method == "keeplora"
-    method_label = "KeepLoRA" if use_keep_lora else "InfLoRA"
-    if use_keep_lora:
-        from openpi.models_pytorch.keep_lora import KeepLoRA
-
-        if args.weight_energy is None:
-            args.weight_energy = 0.85
-        if not 0 < args.weight_energy < 1:
-            raise ValueError("weight-energy must be strictly between 0 and 1")
-    elif args.weight_energy is not None:
-        raise ValueError("weight-energy is only used with --method keeplora")
-    if use_keep_lora and args.inflora_targets is not None:
-        raise ValueError("--inflora-targets is only used with --method inflora")
+    if not 0 < args.weight_energy < 1:
+        raise ValueError("weight-energy must be strictly between 0 and 1")
     plan_path = Path(args.plan).expanduser().resolve()
     plan, plan_hash = load_plan(plan_path)
     source = Path(args.base_weights).expanduser().resolve()
@@ -272,11 +243,6 @@ def main(args):
         if not run_path.is_file():
             raise FileNotFoundError("No run.json found to resume")
         previous_signature = json.loads(run_path.read_text())
-    if not use_keep_lora and args.inflora_targets is None:
-        # Checkpoints created before target selection always used SigLIP only.
-        args.inflora_targets = (
-            "all" if previous_signature is None else previous_signature.get("inflora_targets", "vision")
-        )
     lr_schedule = resolve_lr_schedule(args, previous_signature)
     runtime_args = {
         "resume",
@@ -285,15 +251,10 @@ def main(args):
         "output",
         "num_workers",
         "method",
-        "weight_energy",
         "wandb_enabled",
-        "inflora_targets",
     }
     signature = {key: value for key, value in vars(args).items() if key not in runtime_args}
-    if use_keep_lora:
-        signature.update(method=args.method, weight_energy=args.weight_energy)
-    elif args.inflora_targets == "all" or previous_signature is None or "inflora_targets" in previous_signature:
-        signature.update(method=args.method, inflora_targets=args.inflora_targets)
+    signature["method"] = args.method
     if lr_schedule is not None:
         signature["lr_schedule"] = dataclasses.asdict(lr_schedule)
     signature.update(plan_hash=plan_hash, base_weights=str(source), plan=str(plan_path))
@@ -371,19 +332,12 @@ def main(args):
     safetensors.torch.load_model(model, str(source), strict=True)
     model.to(device)
     model.gradient_checkpointing_enable()
-    full_model = use_keep_lora or args.inflora_targets == "all"
-    if use_keep_lora:
-        adapter = KeepLoRA(model, args.rank, gpm_state)
-    else:
-        adapter = (Pi05InfLoRA if full_model else VisionInfLoRA)(model, args.rank, gpm_state)
+    adapter = KeepLoRA(model, args.rank, gpm_state)
     logging.info(
         "Training %d B parameters across %d blocks", sum(p.numel() for p in adapter.parameters()), len(adapter.layers)
     )
-    if full_model:
-        for stack in ("SigLIP", "Gemma", "Action Expert"):
-            logging.info(
-                "%s: %d attention blocks", stack, sum(transformer_stack(name) == stack for name in adapter.names)
-            )
+    for stack in ("SigLIP", "Gemma", "Action Expert"):
+        logging.info("%s: %d attention blocks", stack, sum(transformer_stack(name) == stack for name in adapter.names))
 
     for position in range(start_task, args.stop_after_tasks):
         task_started = time.monotonic()
@@ -404,7 +358,7 @@ def main(args):
             checkpoint = torch.load(training_path, map_location="cpu", weights_only=True)
             if checkpoint["signature"] != signature:
                 raise ValueError("Training checkpoint configuration mismatch")
-            if use_keep_lora and position == 0:
+            if position == 0:
                 state = torch.load(initial_gpm_path, map_location="cpu", weights_only=True)
                 adapter.gpm = adapter.make_gpm(state)
             adapter.load_adapter_state_dict(checkpoint["adapter"])
@@ -416,20 +370,13 @@ def main(args):
             torch.cuda.set_rng_state_all(checkpoint["cuda_rng"])
         else:
             stat_seed = args.seed + position * 100003
-            if use_keep_lora:
-                torch.manual_seed(stat_seed)
-                model.train()
-                logging.info("Estimating KeepLoRA gradients on %d batches", args.stat_batches)
-                adapter.initialize_from_loss(
-                    keep_lora_losses(model, dataset, args, stat_seed, device), args.weight_energy
-                )
-                # Later tasks can restore their starting subspaces from the previous completed task.
-                if position == 0:
-                    atomic_torch_save(adapter.gpm_state_dict(), initial_gpm_path)
-            else:
-                logging.info("Estimating InfLoRA activation subspaces on %d batches", args.stat_batches)
-                collect_statistics(model, adapter, dataset, args, stat_seed, device)
-                adapter.initialize()
+            torch.manual_seed(stat_seed)
+            model.train()
+            logging.info("Estimating KeepLoRA gradients on %d batches", args.stat_batches)
+            adapter.initialize_from_loss(keep_lora_losses(model, dataset, args, stat_seed, device), args.weight_energy)
+            # Later tasks can restore their starting subspaces from the previous completed task.
+            if position == 0:
+                atomic_torch_save(adapter.gpm_state_dict(), initial_gpm_path)
             save_training(adapter, optimizer, 0, signature, training_path)
         model.train()
         loader = make_loader(dataset, args, start_step, args.steps_per_task, args.seed + position * 100003 + 1)
@@ -470,13 +417,12 @@ def main(args):
                 if step == start_step:
                     if not torch.isfinite(grad_norm) or grad_norm == 0:
                         raise RuntimeError("No nonzero LoRA B gradients")
-                    if full_model:
-                        active_stacks = {
-                            transformer_stack(name)
-                            for name, layer in adapter.projections()
-                            if layer.lora_B.grad is not None and torch.count_nonzero(layer.lora_B.grad)
-                        }
-                        logging.info("Nonzero %s B gradients in: %s", method_label, ", ".join(sorted(active_stacks)))
+                    active_stacks = {
+                        transformer_stack(name)
+                        for name, layer in adapter.projections()
+                        if layer.lora_B.grad is not None and torch.count_nonzero(layer.lora_B.grad)
+                    }
+                    logging.info("Nonzero KeepLoRA B gradients in: %s", ", ".join(sorted(active_stacks)))
                 optimizer.step()
                 if step % 10 == 0 or step + 1 == args.steps_per_task:
                     loss_value, grad_value = loss.item(), grad_norm.item()
@@ -509,15 +455,10 @@ def main(args):
                     save_training(adapter, optimizer, step + 1, signature, training_path)
 
         threshold = args.threshold_start + (args.threshold_end - args.threshold_start) * position / 10
-        if use_keep_lora:
-            adapter.merge()
-        logging.info("Updating %s activation subspaces on %d batches", method_label, args.stat_batches)
+        adapter.merge()
+        logging.info("Updating KeepLoRA activation subspaces on %d batches", args.stat_batches)
         collect_statistics(model, adapter, dataset, args, args.seed + position * 100003, device)
-        if use_keep_lora:
-            adapter.update_protection(threshold)
-        else:
-            adapter.update_gpm(None, threshold)
-            adapter.merge()
+        adapter.update_protection(threshold)
         # Export the ordinary Pi0.5 format: no adapter-aware serving changes needed.
         with adapter.merged_model():
             safetensors.torch.save_model(model, str(task_dir / "model.safetensors.tmp"))
@@ -554,15 +495,10 @@ def parser():
     p.add_argument("--plan")
     p.add_argument("--base-weights")
     p.add_argument("--output")
-    p.add_argument("--method", choices=("keeplora", "inflora"), default="keeplora")
-    p.add_argument(
-        "--inflora-targets",
-        choices=("all", "vision"),
-        help="InfLoRA attention stacks (new run default: all; legacy checkpoints use vision)",
-    )
+    p.add_argument("--method", choices=("keeplora",), default="keeplora", help=argparse.SUPPRESS)
     p.add_argument("--rank", type=int, default=10)
     p.add_argument(
-        "--weight-energy", type=float, help="Pretrained weight energy to protect for KeepLoRA (default: 0.85)"
+        "--weight-energy", type=float, default=0.85, help="Pretrained weight energy to protect (default: 0.85)"
     )
     p.add_argument("--steps-per-task", type=int, default=5000)
     p.add_argument("--batch-size", type=int, default=1)
