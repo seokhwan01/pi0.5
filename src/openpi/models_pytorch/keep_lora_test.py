@@ -1,12 +1,14 @@
 import copy
 from types import SimpleNamespace
 
+import pytest
 import safetensors.torch
 import torch
 from torch import nn
 
+from openpi.models_pytorch.attention_lora import Pi05InfLoRA
+from openpi.models_pytorch.attention_lora import transformer_stack
 from openpi.models_pytorch.keep_lora import KeepLoRA
-from openpi.models_pytorch.keep_lora import transformer_stack
 
 
 def tiny_model():
@@ -62,15 +64,12 @@ def test_initialization_projection_and_checkpoint(tmp_path):
     torch.testing.assert_close(forward(reference, x), adapted)
 
 
-def test_subspace_statistics_exclude_missing_cameras_and_token_padding():
-    model = tiny_model()
-    adapter = KeepLoRA(model, rank=2)
+def collect_toy_features(model, adapter, valid):
     observation = SimpleNamespace(
         image_masks={"base_0_rgb": torch.tensor([True]), "right_wrist_0_rgb": torch.tensor([False])},
         tokenized_prompt_mask=torch.tensor([[True, False]]),
         state=torch.zeros(1, 8),
     )
-    valid = torch.tensor([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]).reshape(1, 1, 8)
     padding = torch.roll(valid, shifts=1, dims=-1) * 100
     with adapter.collect():
         adapter.set_observation_masks(observation)
@@ -78,7 +77,47 @@ def test_subspace_statistics_exclude_missing_cameras_and_token_padding():
             model.vision_tower.self_attn.k_proj(x)
         model.language_model.self_attn.k_proj(torch.cat([valid, valid, padding, valid, padding], dim=1))
         model.gemma_expert.self_attn.k_proj(valid)
-    adapter.update_protection(0.95)
+
+
+@pytest.mark.parametrize("adapter_type", [KeepLoRA, Pi05InfLoRA])
+def test_subspace_statistics_exclude_missing_cameras_and_token_padding(adapter_type):
+    model = tiny_model()
+    adapter = adapter_type(model, rank=2)
+    valid = torch.eye(8)[0].reshape(1, 1, 8)
+    collect_toy_features(model, adapter, valid)
+    if isinstance(adapter, KeepLoRA):
+        adapter.update_protection(0.95)
+    else:
+        adapter.update_gpm(None, 0.95)
     for memory in adapter.gpm.values():
         assert memory.mode == "remove"
         torch.testing.assert_close(memory.basis.abs(), valid.reshape(8, 1).double())
+
+
+def test_pi05_inflora_shares_kv_basis_freezes_a_and_restores_gpm():
+    torch.manual_seed(19)
+    model = tiny_model()
+    base = copy.deepcopy(model)
+    adapter = Pi05InfLoRA(model, rank=2)
+    first_direction = torch.eye(8)[0].reshape(1, 1, 8)
+    collect_toy_features(model, adapter, first_direction)
+    adapter.update_gpm(None, 0.95)
+
+    restored = Pi05InfLoRA(base, rank=2, gpm_state=adapter.gpm_state_dict())
+    next_direction = torch.eye(8)[2].reshape(1, 1, 8)
+    collect_toy_features(base, restored, next_direction)
+    restored.initialize()
+    assert len(restored.gpm) == 3
+    for layer in restored.layers:
+        torch.testing.assert_close(layer.k_proj.lora_A, layer.v_proj.lora_A)
+        assert torch.count_nonzero(layer.k_proj.lora_A) == 1
+    for _, projection in restored.projections():
+        assert not projection.lora_A.requires_grad
+        assert torch.count_nonzero(projection.lora_A @ first_direction.flatten()) == 0
+        assert torch.count_nonzero(projection.lora_B) == 0
+
+    assert len([parameter for parameter in base.parameters() if parameter.requires_grad]) == 6
+    forward(base, next_direction).square().mean().backward()
+    assert all(
+        parameter.grad is not None and torch.count_nonzero(parameter.grad) for parameter in restored.parameters()
+    )

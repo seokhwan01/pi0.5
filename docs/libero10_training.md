@@ -43,7 +43,7 @@ uv run --no-sync scripts/prepare_libero10.py \
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 uv run --no-sync scripts/train_libero10_keeplora.py \
-  --method inflora \
+  --method inflora --inflora-targets vision \
   --plan data/libero10_plan/plan.json --base-weights checkpoints/pi05_base_pytorch \
   --output checkpoints/libero10_smoke --stop-after-tasks 2 --steps-per-task 2 --stat-batches 2
 ```
@@ -54,7 +54,7 @@ CUDA_VISIBLE_DEVICES=0 uv run --no-sync scripts/train_libero10_keeplora.py \
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 uv run --no-sync scripts/train_libero10_keeplora.py \
-  --method inflora \
+  --method inflora --inflora-targets vision \
   --plan data/libero10_plan/plan.json --base-weights checkpoints/pi05_base_pytorch \
   --output checkpoints/libero10_inflora --steps-per-task 5000 --batch-size 1
 ```

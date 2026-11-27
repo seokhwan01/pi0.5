@@ -308,17 +308,18 @@ With torch.compile, inference speed is comparable between JAX and PyTorch.
 
 ## Pi0.5로 LIBERO-10 지속 학습
 
-아래 세 실험은 `pi05_base`에서 시작하고 같은 `data/libero10_plan/plan.json`을 사용합니다. 명령 예시는 기본 태스크 순서에서 **태스크 0~4를 각각 10,000스텝** 학습합니다. 전체 10개를 학습하려면 `--stop-after-tasks 10`을 지정합니다. 서버 저장소 루트에서 실행하고, GPU 번호는 배정받은 번호로 바꿉니다. 중단된 실험을 이어서 실행하려면 원래 명령에 `--resume`을 붙입니다.
+아래 실험은 `pi05_base`에서 시작하고 같은 `data/libero10_plan/plan.json`을 사용합니다. 명령 예시는 기본 태스크 순서에서 **태스크 0~4를 각각 10,000스텝** 학습합니다. 전체 10개를 학습하려면 `--stop-after-tasks 10`을 지정합니다. 서버 저장소 루트에서 실행하고, GPU 번호는 배정받은 번호로 바꿉니다. 중단된 실험을 이어서 실행하려면 원래 명령에 `--resume`을 붙입니다.
 
 | 방법 | 학습 설정 | 사용하는 시연 |
 | --- | --- | --- |
 | 일반 SeqLoRA | JAX. SigLIP 전체, Gemma와 Action Expert의 Attention·FFN LoRA | 현재 태스크 |
 | KeepLoRA | PyTorch. 세 모듈의 Attention K/V에 KeepLoRA | 현재 태스크 |
+| InfLoRA | PyTorch. 세 모듈의 Attention K/V에 InfLoRA | 현재 태스크 |
 | SeqLoRA + 2% ER | 일반 SeqLoRA와 같은 JAX 모델 설정 | 현재 태스크와 이전 태스크당 100개 샘플 |
 
 ### 공통 준비
 
-환경 설치와 LIBERO-10 계획 파일 생성은 준비 안내의 1절과 3절을 따릅니다. KeepLoRA는 준비 안내 2절대로 기본 모델을 PyTorch로 변환해야 합니다. `data/libero10_plan/plan.json`과 `checkpoints/pi05_base_pytorch/model.safetensors`가 이미 있으면 해당 파일을 재사용합니다. 두 JAX 실험은 `pi05_base`의 JAX 가중치를 기본으로 불러옵니다. [환경·데이터 준비 안내](docs/libero10_training.md)
+환경 설치와 LIBERO-10 계획 파일 생성은 준비 안내의 1절과 3절을 따릅니다. KeepLoRA와 InfLoRA는 준비 안내 2절대로 기본 모델을 PyTorch로 변환해야 합니다. `data/libero10_plan/plan.json`과 `checkpoints/pi05_base_pytorch/model.safetensors`가 이미 있으면 해당 파일을 재사용합니다. 두 JAX 실험은 `pi05_base`의 JAX 가중치를 기본으로 불러옵니다. [환경·데이터 준비 안내](docs/libero10_training.md)
 
 ### 1. 일반 SeqLoRA
 
@@ -355,7 +356,21 @@ CUDA_VISIBLE_DEVICES=7 uv run --no-sync scripts/train_libero10_keeplora.py \
   --stop-after-tasks 2 --steps-per-task 2 --stat-batches 2
 ```
 
-### 3. SeqLoRA + 2% ER
+### 3. InfLoRA
+
+SigLIP·Gemma·Action Expert의 Attention K/V에 적용합니다. 각 태스크 시작 시 입력 activation과 이전 태스크의 DualGPM 보호 공간으로 `lora_A`를 초기화해 고정하고, `lora_B`를 학습합니다. 기존 비전 InfLoRA와 같은 기본 배치 1, rank 10, 통계 128배치, 최대 LR `5e-4`, warmup 100스텝을 사용합니다. W&B는 KeepLoRA와 같은 주기로 학습 지표와 카메라 이미지를 기록합니다.
+
+```bash
+CUDA_VISIBLE_DEVICES=7 uv run --no-sync scripts/train_libero10_keeplora.py \
+  --method inflora --plan data/libero10_plan/plan.json \
+  --base-weights checkpoints/pi05_base_pytorch \
+  --output checkpoints/libero10_inflora_all_5tasks \
+  --stop-after-tasks 5 --steps-per-task 10000
+```
+
+새 실행에서 SigLIP K/V에만 적용하려면 `--inflora-targets vision`을 추가합니다. 기존 실행은 `--resume`으로 이어갈 때 저장된 적용 범위를 사용합니다.
+
+### 4. SeqLoRA + 2% ER
 
 논문의 2% 설정에 맞춰 태스크마다 시작 프레임 100개를 중복 없이 뽑아 실험 폴더의 `replay_indices.npy`에 저장합니다. 첫 태스크는 현재 데이터로만 학습합니다. 이후에는 현재 태스크와 이전 모든 태스크의 버퍼를 1:1로 섞습니다. 예를 들어 태스크 4를 학습할 때 리플레이 후보는 태스크 0~3에서 고른 400개입니다. [ER 논문](https://arxiv.org/html/2603.03818v2#A2.SS1)
 
@@ -368,7 +383,7 @@ CUDA_VISIBLE_DEVICES=6,7 XLA_PYTHON_CLIENT_MEM_FRACTION=0.95 \
 
 `--batch-size`는 **합친 뒤의 전체 배치 크기**입니다. 위 명령은 두 번째 태스크부터 매 업데이트에 현재 샘플 1개와 리플레이 샘플 1개를 사용합니다. 배치 크기는 짝수로 지정합니다. ER은 재시작할 때도 저장된 인덱스를 사용합니다.
 
-세 실험 모두 W&B 기록이 기본으로 켜져 있습니다. 서버에서 W&B에 로그인하고 `WANDB_PROJECT`와 `WANDB_ENTITY`로 프로젝트와 계정을 지정할 수 있습니다. 태스크별 W&B 런 ID는 `wandb_id.txt`에 저장합니다. 업로드를 끄려면 학습 명령에 `--no-wandb-enabled`를 붙입니다. 두 JAX 실험은 각 단계의 `metrics.jsonl`에도 학습 지표를 기록합니다.
+네 실험 모두 W&B 기록이 기본으로 켜져 있습니다. 서버에서 W&B에 로그인하고 `WANDB_PROJECT`와 `WANDB_ENTITY`로 프로젝트와 계정을 지정할 수 있습니다. 태스크별 W&B 런 ID는 `wandb_id.txt`에 저장합니다. 업로드를 끄려면 학습 명령에 `--no-wandb-enabled`를 붙입니다. 두 JAX 실험은 각 단계의 `metrics.jsonl`에도 학습 지표를 기록합니다.
 
 ### 서버 추론과 로컬 평가
 
@@ -378,6 +393,7 @@ CUDA_VISIBLE_DEVICES=6,7 XLA_PYTHON_CLIENT_MEM_FRACTION=0.95 \
 | --- | --- | --- |
 | 일반 SeqLoRA | `pi05_libero_seq_lora` | `checkpoints/pi05_libero_seq_lora/seq_lora_5tasks/task_01/9999` |
 | KeepLoRA | `pi05_libero` | `checkpoints/libero10_keeplora_5tasks/task_01` |
+| InfLoRA | `pi05_libero` | `checkpoints/libero10_inflora_all_5tasks/task_01` |
 | SeqLoRA + 2% ER | `pi05_libero_seq_lora` | `checkpoints/pi05_libero_seq_lora/seq_lora_er2_5tasks/task_01/9999` |
 
 KeepLoRA 서버 실행 예시입니다. 두 JAX 실험을 서빙할 때는 `JAX_PLATFORMS=cpu`를 빼고 표의 설정과 경로를 넣습니다.

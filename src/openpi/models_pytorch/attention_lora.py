@@ -1,4 +1,4 @@
-"""InfLoRA for SigLIP K/V projections (A fixed, B trainable).
+"""InfLoRA for Pi0.5 attention K/V projections (A fixed, B trainable).
 
 GPM stores either protected directions (remove) or their orthogonal complement
 (retain). Statistics and decompositions are independent of the optimizer. The
@@ -11,6 +11,19 @@ import math
 import torch
 from torch import nn
 from torch.nn import functional as F  # noqa: N812
+
+from openpi.models_pytorch.preprocessing_pytorch import IMAGE_KEYS
+
+
+def transformer_stack(name):
+    parts = name.split(".")
+    if "vision_tower" in parts:
+        return "SigLIP"
+    if "language_model" in parts:
+        return "Gemma"
+    if "gemma_expert" in parts:
+        return "Action Expert"
+    return None
 
 
 class DualGPM:
@@ -184,22 +197,37 @@ class VisionInfLoRA:
                 handle.remove()
 
     def statistics(self):
-        if set(self._sums) != set(self.names):
-            raise ValueError("No statistics for one or more vision blocks; check image masks")
+        self._validate_statistics()
         self._sums = {name: moment.cpu() for name, moment in self._sums.items()}
         return {name: self._sums[name].double() / self._counts[name] for name in self.names}
 
-    @torch.no_grad()
-    def initialize(self, statistics):
+    def _validate_statistics(self):
+        if self._sums.keys() != set(self.names):
+            raise ValueError("Missing input statistics for one or more attention blocks")
+
+    def _covariances(self, statistics=None):
+        if statistics is None:
+            self._validate_statistics()
         for name, layer in zip(self.names, self.layers, strict=True):
-            a = self.gpm[name].initialize_a(statistics[name], layer.k_proj.lora_A.shape[0])
+            # Consume each moment separately to keep only one double covariance in memory.
+            covariance = (
+                statistics[name]
+                if statistics is not None
+                else self._sums.pop(name).cpu().double() / self._counts.pop(name)
+            )
+            yield name, layer, covariance
+
+    @torch.no_grad()
+    def initialize(self, statistics=None):
+        for name, layer, covariance in self._covariances(statistics):
+            a = self.gpm[name].initialize_a(covariance, layer.k_proj.lora_A.shape[0])
             for projection in (layer.k_proj, layer.v_proj):
                 projection.lora_A.copy_(a)
                 projection.lora_B.zero_()
 
     def update_gpm(self, statistics, threshold):
-        for name in self.names:
-            self.gpm[name].update(statistics[name], threshold)
+        for name, _, covariance in self._covariances(statistics):
+            self.gpm[name].update(covariance, threshold)
 
     def gpm_state_dict(self):
         return {name: gpm.state_dict() for name, gpm in self.gpm.items()}
@@ -252,3 +280,75 @@ class VisionInfLoRA:
         finally:
             for layer, key, projection in originals:
                 setattr(layer, key, projection)
+
+
+class Pi05InfLoRA(VisionInfLoRA):
+    """Share an activation-based InfLoRA subspace across K/V in each Pi0.5 attention block."""
+
+    @staticmethod
+    def is_target(name):
+        return name.endswith(".self_attn") and transformer_stack(name) is not None
+
+    def __init__(self, model, rank, gpm_state=None):
+        super().__init__(model, rank, gpm_state)
+        stacks = {transformer_stack(name) for name in self.names}
+        if stacks != {"SigLIP", "Gemma", "Action Expert"}:
+            raise ValueError(f"Expected K/V projections in all three Pi0.5 stacks, found {sorted(stacks)}")
+
+    def projections(self):
+        for name, layer in zip(self.names, self.layers, strict=True):
+            yield f"{name}.k_proj", layer.k_proj
+            yield f"{name}.v_proj", layer.v_proj
+
+    @contextlib.contextmanager
+    def collect(self):
+        """Collect one input covariance per attention block with padded tokens excluded."""
+        self._sums = {}
+        self._counts = {}
+        handles = []
+
+        def hook(name, inputs):
+            x = inputs[0].detach()
+            stack = transformer_stack(name)
+            if stack == "SigLIP":
+                camera = self._camera_calls.get(name, 0)
+                self._camera_calls[name] = camera + 1
+                x = x[self._camera_masks[camera]]
+            elif stack == "Gemma":
+                if self._prefix_mask is None:
+                    vision_tokens, remainder = divmod(
+                        x.shape[1] - self._language_mask.shape[1], len(self._camera_masks)
+                    )
+                    if vision_tokens <= 0 or remainder:
+                        raise ValueError("Cannot match Gemma prefix positions to image and language masks")
+                    self._prefix_mask = torch.cat(
+                        [mask[:, None].expand(-1, vision_tokens) for mask in self._camera_masks]
+                        + [self._language_mask],
+                        dim=1,
+                    )
+                x = x[self._prefix_mask]
+            x = x.reshape(-1, x.shape[-1]).float()
+            if x.shape[0] == 0:
+                return
+            if name not in self._sums:
+                self._sums[name] = x.T @ x
+                self._counts[name] = x.shape[0]
+            else:
+                self._sums[name].addmm_(x.T, x)
+                self._counts[name] += x.shape[0]
+
+        try:
+            for name, layer in zip(self.names, self.layers, strict=True):
+                handles.append(layer.k_proj.register_forward_pre_hook(lambda _layer, inputs, n=name: hook(n, inputs)))
+            with torch.no_grad():
+                yield
+        finally:
+            for handle in handles:
+                handle.remove()
+
+    def set_observation_masks(self, observation):
+        default = torch.ones(observation.state.shape[:-1], device=observation.state.device, dtype=torch.bool)
+        self._camera_masks = [observation.image_masks.get(key, default).bool() for key in IMAGE_KEYS]
+        self._language_mask = observation.tokenized_prompt_mask.bool()
+        self._camera_calls = {}
+        self._prefix_mask = None
