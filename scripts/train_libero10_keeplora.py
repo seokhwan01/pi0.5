@@ -144,15 +144,12 @@ def wandb_task(args, task_dir, task):
 def log_camera_views(run, batch, step):
     import wandb
 
-    images = batch["image"]
-    masks = batch["image_mask"]
-    previews = []
-    for index in range(min(5, len(next(iter(images.values()))))):
-        views = [image[index].numpy() for name, image in images.items() if masks[name][index]]
-        if views:
-            previews.append(wandb.Image(np.concatenate(views, axis=1)))
-    if previews:
-        run.log({"camera_views": previews}, step=max(step, run.step))
+    images = list(batch["image"].values())
+    previews = [
+        wandb.Image(np.concatenate([image[index].numpy() for image in images], axis=1))
+        for index in range(min(5, len(images[0])))
+    ]
+    run.log({"camera_views": previews}, step=max(step, run.step))
 
 
 @torch.no_grad()
@@ -176,10 +173,10 @@ def split_matrix_norm(model):
 
 @torch.no_grad()
 def matrix_param_norm(fixed, trainable):
-    squared_norm = fixed + sum(
-        torch.linalg.vector_norm(parameter, dtype=torch.float32).square() for parameter in trainable
-    )
-    return squared_norm.sqrt().item()
+    if not trainable:
+        return fixed.sqrt()
+    norms = torch.stack([torch.linalg.vector_norm(parameter, dtype=torch.float32) for parameter in trainable])
+    return (fixed + norms.square().sum()).sqrt()
 
 
 def save_training(adapter, optimizer, step, signature, path):
@@ -197,29 +194,27 @@ def save_training(adapter, optimizer, step, signature, path):
 
 
 def resolve_lr_schedule(args, previous_signature):
-    from openpi.training import config
-    from openpi.training import optimizer as optimizer_config
-
+    default_lr, default_warmup = 5e-4, 100
+    saved_schedule = None
     if previous_signature is not None:
         saved_schedule = previous_signature.get("lr_schedule")
-        schedule = optimizer_config.CosineDecaySchedule(**saved_schedule) if saved_schedule is not None else None
         default_lr, default_warmup = previous_signature["lr"], previous_signature["warmup_steps"]
-    elif args.method == "keeplora":
-        schedule = config.get_config("pi05_libero_seq_lora").lr_schedule
-        default_lr, default_warmup = schedule.peak_lr, schedule.warmup_steps
-    else:
-        schedule = None
-        default_lr, default_warmup = 5e-4, 100
 
     args.lr = default_lr if args.lr is None else args.lr
     args.warmup_steps = default_warmup if args.warmup_steps is None else args.warmup_steps
     if args.lr <= 0 or args.warmup_steps < 0:
         raise ValueError("Require lr > 0 and warmup-steps >= 0")
-    if schedule is not None:
-        if args.warmup_steps >= schedule.decay_steps:
-            raise ValueError("warmup-steps must be smaller than the learning rate schedule's decay_steps")
-        return dataclasses.replace(schedule, peak_lr=args.lr, warmup_steps=args.warmup_steps)
-    return None
+    if saved_schedule is None:
+        return None
+
+    from openpi.training import optimizer as optimizer_config
+
+    schedule = optimizer_config.CosineDecaySchedule(
+        **(saved_schedule | {"peak_lr": args.lr, "warmup_steps": args.warmup_steps})
+    )
+    if schedule.warmup_steps >= schedule.decay_steps:
+        raise ValueError("warmup-steps must be smaller than the learning rate schedule's decay_steps")
+    return schedule
 
 
 def main(args):
@@ -319,6 +314,7 @@ def main(args):
     )
     norm_stats = normalize.load(plan_path.parent)
     template = config.get_config("pi05_libero")
+    wandb_log_interval = config.get_config("pi05_libero_seq_lora").log_interval
     # The standard pi05_libero policy will find its normalization at this asset id.
     asset_id = template.data.assets.asset_id or template.data.repo_id
     data_factory = dataclasses.replace(
@@ -433,6 +429,8 @@ def main(args):
         ):
             if run is not None:
                 fixed_norm, trainable_weights = split_matrix_norm(model)
+                metric_totals = torch.zeros(3, device=device)
+                metric_count = 0
             for step, batch in enumerate(pbar, start=start_step):
                 if run is not None and step == start_step and run.summary.get("camera_views") is None:
                     log_camera_views(run, batch, step)
@@ -473,16 +471,23 @@ def main(args):
                         grad_value,
                         lr,
                     )
-                    if run is not None:
+                if run is not None:
+                    param_norm = matrix_param_norm(fixed_norm, trainable_weights)
+                    metric_totals += torch.stack((loss.detach(), grad_norm, param_norm))
+                    metric_count += 1
+                    if step % wandb_log_interval == 0 or step + 1 == args.steps_per_task:
+                        avg_loss, avg_grad_norm, avg_param_norm = (metric_totals / metric_count).tolist()
                         run.log(
                             {
-                                "loss": loss_value,
-                                "grad_norm": grad_value,
-                                "param_norm": matrix_param_norm(fixed_norm, trainable_weights),
+                                "loss": avg_loss,
+                                "grad_norm": avg_grad_norm,
+                                "param_norm": avg_param_norm,
                                 "learning_rate": lr,
                             },
-                            step=step + 1,
+                            step=step,
                         )
+                        metric_totals.zero_()
+                        metric_count = 0
                 if (step + 1) % args.save_interval == 0 or step + 1 == args.steps_per_task:
                     save_training(adapter, optimizer, step + 1, signature, training_path)
 
@@ -539,8 +544,8 @@ def parser():
     p.add_argument("--steps-per-task", type=int, default=5000)
     p.add_argument("--batch-size", type=int, default=1)
     p.add_argument("--stat-batches", type=int, default=128)
-    p.add_argument("--lr", type=float, help="Override the peak learning rate")
-    p.add_argument("--warmup-steps", type=int, help="Override the learning rate warmup steps")
+    p.add_argument("--lr", type=float, help="Peak learning rate (new run default: 5e-4)")
+    p.add_argument("--warmup-steps", type=int, help="Learning rate warmup steps (new run default: 100)")
     p.add_argument("--threshold-start", type=float, default=0.95)
     p.add_argument("--threshold-end", type=float, default=1.0)
     p.add_argument("--save-interval", type=int, default=500)

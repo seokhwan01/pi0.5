@@ -342,6 +342,8 @@ CUDA_VISIBLE_DEVICES=7 uv run --no-sync scripts/train_libero10_keeplora.py \
   --stop-after-tasks 5 --steps-per-task 10000 --stat-batches 128
 ```
 
+새 KeepLoRA 실행의 기본 학습률은 태스크당 warmup 100스텝, 최대 `5e-4`, 태스크 종료를 기준으로 코사인 감쇠입니다. `--resume`은 실행에 저장된 학습률 스케줄을 사용합니다. W&B의 `loss`, `grad_norm`, `param_norm`은 기본 Pi0.5 학습과 같은 100스텝 구간으로 평균을 내고, `camera_views`에 태스크별 첫 배치의 입력 이미지를 기록합니다.
+
 `--stat-batches`는 태스크 시작 시 gradient를 구할 배치 수와 태스크 종료 후 activation을 수집할 배치 수입니다. 정규화에는 계획 파일 옆의 `norm_stats.json`을 사용합니다. 실행만 점검하려면 별도 출력 폴더에서 처음 두 태스크를 각각 2스텝씩 돌립니다.
 
 ```bash
