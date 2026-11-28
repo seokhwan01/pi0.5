@@ -358,6 +358,14 @@ CUDA_VISIBLE_DEVICES=7 uv run --no-sync scripts/train_libero10_keeplora.py \
   --stop-after-tasks 2 --steps-per-task 2 --stat-batches 2
 ```
 
+기존 KeepLoRA 실행에서 초기 gradient 에너지를 확인하려면 아래처럼 태스크 위치를 지정합니다. 실행 당시의 설정과 시작 체크포인트로 통계 배치만 계산합니다. 출력의 `allowed_pct_of_raw`는 보호 공간을 제외하고 남은 비율이고, `lora_pct_of_raw`는 LoRA가 선택한 방향에 담긴 비율입니다.
+
+```bash
+CUDA_VISIBLE_DEVICES=7 uv run --no-sync scripts/train_libero10_keeplora.py \
+  --output checkpoints/libero10_keeplora_5tasks --measure-gradients 0 \
+  --gradient-report data/keeplora_gradient_task_00.json
+```
+
 ### 3. InfLoRA
 
 SigLIP·Gemma·Action Expert의 Attention K/V에 적용합니다. 각 태스크 시작 시 입력 activation과 이전 태스크의 DualGPM 보호 공간으로 `lora_A`를 초기화해 고정하고, `lora_B`를 학습합니다. 기본 배치는 1, 통계는 128배치, 최대 LR은 `5e-4`, warmup은 100스텝입니다. W&B는 KeepLoRA와 같은 주기로 학습 지표와 카메라 이미지를 기록합니다.

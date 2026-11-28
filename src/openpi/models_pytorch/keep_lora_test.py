@@ -45,8 +45,14 @@ def test_initialization_projection_and_checkpoint(tmp_path):
     x = torch.randn(2, 8)
     target = torch.randn_like(forward(model, x))
     original = forward(model, x).detach()
+    (forward(reference, x) - target).square().mean().backward()
+    reference_params = dict(reference.named_parameters())
     adapter = KeepLoRA(model, rank=2)
-    adapter.initialize_from_loss(((forward(model, x) - target).square().mean() for _ in range(2)), weight_energy=0.5)
+    measurements = adapter.initialize_from_loss(
+        ((forward(model, x) - target).square().mean() for _ in range(2)),
+        weight_energy=0.5,
+        measure_gradient_energy=True,
+    )
 
     torch.testing.assert_close(forward(model, x), original, rtol=0, atol=0)
     assert {transformer_stack(name) for name, _ in adapter.projections()} == {"SigLIP", "Gemma", "Action Expert"}
@@ -56,6 +62,11 @@ def test_initialization_projection_and_checkpoint(tmp_path):
         assert torch.linalg.vector_norm(layer.lora_A.double() @ protected) < 1e-5
         assert torch.count_nonzero(layer.lora_B_initial) > 0
         assert layer.weight.grad is None
+        dense = reference_params[f"{name}.weight"].grad
+        allowed = dense - dense @ protected.float() @ protected.float().T
+        assert measurements[name]["raw_energy"] == pytest.approx(dense.square().sum().item())
+        assert measurements[name]["allowed_energy"] == pytest.approx(allowed.square().sum().item())
+        assert measurements[name]["lora_energy"] == pytest.approx((allowed @ layer.lora_A.T).square().sum().item())
 
     optimizer = torch.optim.AdamW(adapter.parameters(), lr=0.01)
     (forward(model, x) - target).square().mean().backward()

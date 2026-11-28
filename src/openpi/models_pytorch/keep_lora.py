@@ -39,7 +39,7 @@ class KeepLoRA(Pi05InfLoRA):
         names = [name for name, _ in self.projections()]
         return self.load_gpm(names, gpm_state)
 
-    def initialize_from_loss(self, losses, weight_energy):
+    def initialize_from_loss(self, losses, weight_energy, *, measure_gradient_energy=False):
         """Estimate dense K/V gradients from the current task, then initialize the low-rank factors."""
         projections = dict(self.projections())
         gradients = {
@@ -68,6 +68,7 @@ class KeepLoRA(Pi05InfLoRA):
         if count == 0:
             raise ValueError("KeepLoRA requires at least one gradient estimation batch")
 
+        measurements = {} if measure_gradient_energy else None
         with torch.no_grad():
             for name, layer in projections.items():
                 memory = self.gpm[name]
@@ -86,9 +87,18 @@ class KeepLoRA(Pi05InfLoRA):
                 u, singular, vh = torch.linalg.svd(allowed, full_matrices=False)
                 cutoff = torch.linalg.vector_norm(gradient) * 1e-6
                 rank = min(layer.lora_A.shape[0], int((singular > cutoff).sum()))
+                if measurements is not None:
+                    measurements[name] = {
+                        "raw_energy": gradient.square().sum(dtype=torch.float64).item(),
+                        "allowed_energy": allowed.square().sum(dtype=torch.float64).item(),
+                        "lora_energy": singular[:rank].square().sum(dtype=torch.float64).item(),
+                        "requested_rank": layer.lora_A.shape[0],
+                        "effective_rank": rank,
+                    }
                 layer.lora_A[:rank].copy_(vh[:rank])
                 layer.lora_B[:, :rank].copy_(u[:, :rank] * singular[:rank])
                 layer.lora_B_initial.copy_(layer.lora_B)
+        return measurements
 
     def update_protection(self, threshold):
         for name, _, covariance in self._covariances():
