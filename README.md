@@ -321,6 +321,8 @@ With torch.compile, inference speed is comparable between JAX and PyTorch.
 
 환경 설치와 LIBERO-10 계획 파일 생성은 준비 안내의 1절과 3절을 따릅니다. KeepLoRA와 InfLoRA는 준비 안내 2절대로 기본 모델을 PyTorch로 변환해야 합니다. `data/libero10_plan/plan.json`과 `checkpoints/pi05_base_pytorch/model.safetensors`가 이미 있으면 해당 파일을 재사용합니다. 두 JAX 실험은 `pi05_base`의 JAX 가중치를 기본으로 불러옵니다. [환경·데이터 준비 안내](docs/libero10_training.md)
 
+새 KeepLoRA와 InfLoRA 실행의 기본 LoRA rank는 SigLIP 10, Gemma 16, Action Expert 32입니다. `--rank 10`으로 세 모듈을 공통 rank 10으로 설정하거나 `--siglip-rank`, `--gemma-rank`, `--action-expert-rank`로 개별 값을 지정할 수 있습니다. 새 rank로 학습할 때는 새 출력 폴더를 사용합니다. `--resume`은 저장된 rank를 복원합니다.
+
 ### 1. 일반 SeqLoRA
 
 ```bash
@@ -336,7 +338,7 @@ SigLIP 27개, Gemma 18개, Action Expert 18개 블록의 Attention K/V에 적용
 
 ```bash
 CUDA_VISIBLE_DEVICES=7 uv run --no-sync scripts/train_libero10_keeplora.py \
-  --rank 10 --batch-size 1 \
+  --batch-size 1 \
   --plan data/libero10_plan/plan.json \
   --base-weights checkpoints/pi05_base_pytorch \
   --output checkpoints/libero10_keeplora_5tasks \
@@ -349,7 +351,7 @@ CUDA_VISIBLE_DEVICES=7 uv run --no-sync scripts/train_libero10_keeplora.py \
 
 ```bash
 CUDA_VISIBLE_DEVICES=7 uv run --no-sync scripts/train_libero10_keeplora.py \
-  --rank 10 --batch-size 1 \
+  --batch-size 1 \
   --plan data/libero10_plan/plan.json \
   --base-weights checkpoints/pi05_base_pytorch \
   --output checkpoints/libero10_keeplora_smoke \
@@ -358,7 +360,7 @@ CUDA_VISIBLE_DEVICES=7 uv run --no-sync scripts/train_libero10_keeplora.py \
 
 ### 3. InfLoRA
 
-SigLIP·Gemma·Action Expert의 Attention K/V에 적용합니다. 각 태스크 시작 시 입력 activation과 이전 태스크의 DualGPM 보호 공간으로 `lora_A`를 초기화해 고정하고, `lora_B`를 학습합니다. 기존 비전 InfLoRA와 같은 기본 배치 1, rank 10, 통계 128배치, 최대 LR `5e-4`, warmup 100스텝을 사용합니다. W&B는 KeepLoRA와 같은 주기로 학습 지표와 카메라 이미지를 기록합니다.
+SigLIP·Gemma·Action Expert의 Attention K/V에 적용합니다. 각 태스크 시작 시 입력 activation과 이전 태스크의 DualGPM 보호 공간으로 `lora_A`를 초기화해 고정하고, `lora_B`를 학습합니다. 기본 배치는 1, 통계는 128배치, 최대 LR은 `5e-4`, warmup은 100스텝입니다. W&B는 KeepLoRA와 같은 주기로 학습 지표와 카메라 이미지를 기록합니다.
 
 ```bash
 CUDA_VISIBLE_DEVICES=7 uv run --no-sync scripts/train_libero10_inflora.py \

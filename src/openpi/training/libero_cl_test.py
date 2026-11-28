@@ -1,8 +1,12 @@
+import argparse
+
 import numpy as np
 import pytest
 
 from openpi.training.libero_cl import StepBatchSampler
+from openpi.training.libero_cl import add_lora_rank_arguments
 from openpi.training.libero_cl import canonical_instruction
+from openpi.training.libero_cl import resolve_lora_ranks
 from openpi.training.libero_cl import resolve_task_ids
 
 
@@ -28,3 +32,17 @@ def test_sampler_resume_and_single_task_bounds():
     assert np.min(full) >= 0
     assert np.max(full) < 7
     assert full != list(StepBatchSampler(7, 4, 0, 10, seed=100))
+
+
+def test_lora_rank_defaults_preserve_saved_ranks_on_resume():
+    parser = argparse.ArgumentParser()
+    add_lora_rank_arguments(parser)
+    ranks, overrides = resolve_lora_ranks(parser.parse_args([]), None)
+    assert ranks == {"SigLIP": 10, "Gemma": 16, "Action Expert": 32}
+    assert overrides == {"siglip_rank": 10, "gemma_rank": 16, "action_expert_rank": 32}
+    assert resolve_lora_ranks(parser.parse_args([]), {"rank": None, **overrides}) == (ranks, overrides)
+
+    legacy_ranks, legacy_overrides = resolve_lora_ranks(parser.parse_args([]), {"rank": 10})
+    assert legacy_ranks == dict.fromkeys(ranks, 10)
+    assert legacy_overrides == {}
+    assert resolve_lora_ranks(parser.parse_args([]), None, vision_only=True) == ({"SigLIP": 10}, {"siglip_rank": 10})

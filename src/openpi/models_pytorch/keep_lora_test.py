@@ -26,6 +26,18 @@ def forward(model, x):
     return torch.cat([projection(x) for _, projection in model.named_modules() if isinstance(projection, nn.Linear)])
 
 
+@pytest.mark.parametrize("adapter_type", [KeepLoRA, Pi05InfLoRA])
+def test_kv_adapters_use_their_modules_rank(adapter_type):
+    ranks = {"SigLIP": 1, "Gemma": 2, "Action Expert": 3}
+    adapter = adapter_type(tiny_model(), rank=ranks)
+    for name, projection in adapter.projections():
+        rank = ranks[transformer_stack(name)]
+        assert projection.lora_A.shape == (rank, 8)
+        assert projection.lora_B.shape == (8, rank)
+    restored = adapter_type(tiny_model(), rank=ranks)
+    restored.load_adapter_state_dict(adapter.adapter_state_dict())
+
+
 def test_initialization_projection_and_checkpoint(tmp_path):
     torch.manual_seed(19)
     model = tiny_model()

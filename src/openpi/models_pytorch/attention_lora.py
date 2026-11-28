@@ -5,6 +5,7 @@ GPM stores either protected directions (remove) or their orthogonal complement
 energy convention matches InfLoRA: squared singular values of the second moment.
 """
 
+from collections.abc import Mapping
 import contextlib
 import math
 
@@ -148,8 +149,9 @@ class VisionInfLoRA:
                     raise ValueError("InfLoRA is already installed")
                 if module.k_proj.in_features != module.v_proj.in_features:
                     raise ValueError(f"K/V input dimensions differ at {name}")
-                module.k_proj = self.projection_type(module.k_proj, rank)
-                module.v_proj = self.projection_type(module.v_proj, rank)
+                layer_rank = rank[transformer_stack(name)] if isinstance(rank, Mapping) else rank
+                module.k_proj = self.projection_type(module.k_proj, layer_rank)
+                module.v_proj = self.projection_type(module.v_proj, layer_rank)
                 self.layers.append(module)
                 self.names.append(name)
         if not self.layers:

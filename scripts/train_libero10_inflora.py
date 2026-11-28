@@ -25,8 +25,11 @@ import tqdm_loggable.auto as tqdm
 from openpi.models_pytorch.attention_lora import Pi05InfLoRA
 from openpi.models_pytorch.attention_lora import VisionInfLoRA
 from openpi.models_pytorch.attention_lora import transformer_stack
+from openpi.training.libero_cl import LORA_RANK_OPTIONS
 from openpi.training.libero_cl import StepBatchSampler
+from openpi.training.libero_cl import add_lora_rank_arguments
 from openpi.training.libero_cl import load_plan
+from openpi.training.libero_cl import resolve_lora_ranks
 
 
 def environment_report():
@@ -102,7 +105,7 @@ def atomic_torch_save(value, path):
 
 
 @contextlib.contextmanager
-def wandb_task(args, task_dir, task):
+def wandb_task(args, task_dir, task, module_ranks):
     if not args.wandb_enabled or os.environ.get("WANDB_MODE") == "disabled":
         yield None
         return
@@ -121,6 +124,7 @@ def wandb_task(args, task_dir, task):
             "suite": "libero_10",
             "suite_task_id": task["suite_task_id"],
             "rank": args.rank,
+            "module_ranks": module_ranks,
             "batch_size": args.batch_size,
             "steps_per_task": args.steps_per_task,
             "stat_batches": args.stat_batches,
@@ -225,11 +229,8 @@ def main(args):
         raise RuntimeError("This trainer requires a CUDA GPU with bfloat16 support")
     if int(os.environ.get("WORLD_SIZE", "1")) != 1:
         raise ValueError("Use one GPU/process; this trainer does not implement DDP statistics reduction")
-    if (
-        min(args.rank, args.steps_per_task, args.batch_size, args.stat_batches, args.save_interval, args.cpu_threads)
-        <= 0
-    ):
-        raise ValueError("Rank, batch counts, training steps and save interval must be positive")
+    if min(args.steps_per_task, args.batch_size, args.stat_batches, args.save_interval, args.cpu_threads) <= 0:
+        raise ValueError("Batch counts, training steps and save interval must be positive")
     if not 1 <= args.stop_after_tasks <= 10 or args.num_workers < 0:
         raise ValueError("stop-after-tasks must be 1..10 and num-workers must be nonnegative")
     if not 0 < args.threshold_start <= args.threshold_end <= 1:
@@ -258,6 +259,8 @@ def main(args):
             "all" if previous_signature is None else previous_signature.get("inflora_targets", "vision")
         )
     lr_schedule = resolve_lr_schedule(args, previous_signature)
+    full_model = args.inflora_targets == "all"
+    module_ranks, rank_overrides = resolve_lora_ranks(args, previous_signature, vision_only=not full_model)
     runtime_args = {
         "resume",
         "stop_after_tasks",
@@ -267,8 +270,9 @@ def main(args):
         "method",
         "wandb_enabled",
         "inflora_targets",
-    }
+    } | LORA_RANK_OPTIONS.keys()
     signature = {key: value for key, value in vars(args).items() if key not in runtime_args}
+    signature.update(rank_overrides)
     if args.inflora_targets == "all" or previous_signature is None or "inflora_targets" in previous_signature:
         signature.update(method=args.method, inflora_targets=args.inflora_targets)
     if lr_schedule is not None:
@@ -348,16 +352,17 @@ def main(args):
     safetensors.torch.load_model(model, str(source), strict=True)
     model.to(device)
     model.gradient_checkpointing_enable()
-    full_model = args.inflora_targets == "all"
-    adapter = (Pi05InfLoRA if full_model else VisionInfLoRA)(model, args.rank, gpm_state)
+    adapter = (Pi05InfLoRA if full_model else VisionInfLoRA)(model, module_ranks, gpm_state)
     logging.info(
         "Training %d B parameters across %d blocks", sum(p.numel() for p in adapter.parameters()), len(adapter.layers)
     )
-    if full_model:
-        for stack in ("SigLIP", "Gemma", "Action Expert"):
-            logging.info(
-                "%s: %d attention blocks", stack, sum(transformer_stack(name) == stack for name in adapter.names)
-            )
+    for stack, rank in module_ranks.items():
+        logging.info(
+            "%s: %d attention blocks, LoRA rank %d",
+            stack,
+            sum(transformer_stack(name) == stack for name in adapter.names),
+            rank,
+        )
 
     for position in range(start_task, args.stop_after_tasks):
         task_started = time.monotonic()
@@ -393,7 +398,7 @@ def main(args):
         model.train()
         loader = make_loader(dataset, args, start_step, args.steps_per_task, args.seed + position * 100003 + 1)
         with (
-            wandb_task(args, task_dir, task) as run,
+            wandb_task(args, task_dir, task, module_ranks) as run,
             tqdm.tqdm(
                 loader,
                 desc=f"task_{position:02d}",
@@ -514,7 +519,7 @@ def parser():
         choices=("all", "vision"),
         help="InfLoRA attention stacks (new run default: all; legacy checkpoints use vision)",
     )
-    p.add_argument("--rank", type=int, default=10)
+    add_lora_rank_arguments(p)
     p.add_argument("--steps-per-task", type=int, default=5000)
     p.add_argument("--batch-size", type=int, default=1)
     p.add_argument("--stat-batches", type=int, default=128)

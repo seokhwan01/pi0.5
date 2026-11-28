@@ -8,6 +8,49 @@ import re
 
 import numpy as np
 
+LORA_RANK_OPTIONS = {
+    "siglip_rank": "SigLIP",
+    "gemma_rank": "Gemma",
+    "action_expert_rank": "Action Expert",
+}
+DEFAULT_LORA_RANKS = {"SigLIP": 10, "Gemma": 16, "Action Expert": 32}
+
+
+def add_lora_rank_arguments(parser):
+    parser.add_argument("--rank", type=int, help="Use a common rank instead of the module defaults (10, 16, 32)")
+    for option, module in LORA_RANK_OPTIONS.items():
+        parser.add_argument(f"--{option.replace('_', '-')}", type=int, help=f"Override the LoRA rank for {module}")
+
+
+def resolve_lora_ranks(args, previous_signature, *, vision_only=False):
+    """Resolve active ranks and persist the effective per-module defaults for resume."""
+    saved = previous_signature or {}
+    if args.rank is None:
+        args.rank = saved.get("rank")
+    if args.rank is not None and args.rank <= 0:
+        raise ValueError("LoRA rank must be positive")
+    ranks = {
+        module: default if args.rank is None else args.rank
+        for module, default in DEFAULT_LORA_RANKS.items()
+        if not vision_only or module == "SigLIP"
+    }
+    overrides = {}
+    for option, module in LORA_RANK_OPTIONS.items():
+        requested = getattr(args, option)
+        rank = saved.get(option) if requested is None else requested
+        if rank is None:
+            continue
+        if module not in ranks:
+            raise ValueError(f"Cannot set a rank for {module} when training SigLIP only")
+        if rank <= 0:
+            raise ValueError(f"LoRA rank for {module} must be positive")
+        ranks[module] = rank
+        overrides[option] = rank
+    if args.rank is None:
+        # Store the resolved rank even if it came from a default that may change later.
+        overrides = {option: ranks[module] for option, module in LORA_RANK_OPTIONS.items() if module in ranks}
+    return ranks, overrides
+
 
 def canonical_instruction(value):
     value = re.sub(r"^.*?SCENE\d+_", "", value)

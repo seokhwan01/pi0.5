@@ -24,8 +24,11 @@ import tqdm_loggable.auto as tqdm
 
 from openpi.models_pytorch.attention_lora import transformer_stack
 from openpi.models_pytorch.keep_lora import KeepLoRA
+from openpi.training.libero_cl import LORA_RANK_OPTIONS
 from openpi.training.libero_cl import StepBatchSampler
+from openpi.training.libero_cl import add_lora_rank_arguments
 from openpi.training.libero_cl import load_plan
+from openpi.training.libero_cl import resolve_lora_ranks
 
 
 def environment_report():
@@ -91,7 +94,7 @@ def atomic_torch_save(value, path):
 
 
 @contextlib.contextmanager
-def wandb_task(args, task_dir, task):
+def wandb_task(args, task_dir, task, module_ranks):
     if not args.wandb_enabled or os.environ.get("WANDB_MODE") == "disabled":
         yield None
         return
@@ -110,6 +113,7 @@ def wandb_task(args, task_dir, task):
             "suite": "libero_10",
             "suite_task_id": task["suite_task_id"],
             "rank": args.rank,
+            "module_ranks": module_ranks,
             "batch_size": args.batch_size,
             "steps_per_task": args.steps_per_task,
             "stat_batches": args.stat_batches,
@@ -214,11 +218,8 @@ def main(args):
         raise RuntimeError("This trainer requires a CUDA GPU with bfloat16 support")
     if int(os.environ.get("WORLD_SIZE", "1")) != 1:
         raise ValueError("Use one GPU/process; this trainer does not implement DDP statistics reduction")
-    if (
-        min(args.rank, args.steps_per_task, args.batch_size, args.stat_batches, args.save_interval, args.cpu_threads)
-        <= 0
-    ):
-        raise ValueError("Rank, batch counts, training steps and save interval must be positive")
+    if min(args.steps_per_task, args.batch_size, args.stat_batches, args.save_interval, args.cpu_threads) <= 0:
+        raise ValueError("Batch counts, training steps and save interval must be positive")
     if not 1 <= args.stop_after_tasks <= 10 or args.num_workers < 0:
         raise ValueError("stop-after-tasks must be 1..10 and num-workers must be nonnegative")
     if not 0 < args.threshold_start <= args.threshold_end <= 1:
@@ -244,6 +245,7 @@ def main(args):
             raise FileNotFoundError("No run.json found to resume")
         previous_signature = json.loads(run_path.read_text())
     lr_schedule = resolve_lr_schedule(args, previous_signature)
+    module_ranks, rank_overrides = resolve_lora_ranks(args, previous_signature)
     runtime_args = {
         "resume",
         "stop_after_tasks",
@@ -252,9 +254,10 @@ def main(args):
         "num_workers",
         "method",
         "wandb_enabled",
-    }
+    } | LORA_RANK_OPTIONS.keys()
     signature = {key: value for key, value in vars(args).items() if key not in runtime_args}
     signature["method"] = args.method
+    signature.update(rank_overrides)
     if lr_schedule is not None:
         signature["lr_schedule"] = dataclasses.asdict(lr_schedule)
     signature.update(plan_hash=plan_hash, base_weights=str(source), plan=str(plan_path))
@@ -332,12 +335,17 @@ def main(args):
     safetensors.torch.load_model(model, str(source), strict=True)
     model.to(device)
     model.gradient_checkpointing_enable()
-    adapter = KeepLoRA(model, args.rank, gpm_state)
+    adapter = KeepLoRA(model, module_ranks, gpm_state)
     logging.info(
         "Training %d B parameters across %d blocks", sum(p.numel() for p in adapter.parameters()), len(adapter.layers)
     )
-    for stack in ("SigLIP", "Gemma", "Action Expert"):
-        logging.info("%s: %d attention blocks", stack, sum(transformer_stack(name) == stack for name in adapter.names))
+    for stack, rank in module_ranks.items():
+        logging.info(
+            "%s: %d attention blocks, LoRA rank %d",
+            stack,
+            sum(transformer_stack(name) == stack for name in adapter.names),
+            rank,
+        )
 
     for position in range(start_task, args.stop_after_tasks):
         task_started = time.monotonic()
@@ -381,7 +389,7 @@ def main(args):
         model.train()
         loader = make_loader(dataset, args, start_step, args.steps_per_task, args.seed + position * 100003 + 1)
         with (
-            wandb_task(args, task_dir, task) as run,
+            wandb_task(args, task_dir, task, module_ranks) as run,
             tqdm.tqdm(
                 loader,
                 desc=f"task_{position:02d}",
@@ -496,7 +504,7 @@ def parser():
     p.add_argument("--base-weights")
     p.add_argument("--output")
     p.add_argument("--method", choices=("keeplora",), default="keeplora", help=argparse.SUPPRESS)
-    p.add_argument("--rank", type=int, default=10)
+    add_lora_rank_arguments(p)
     p.add_argument(
         "--weight-energy", type=float, default=0.85, help="Pretrained weight energy to protect (default: 0.85)"
     )
