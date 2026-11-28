@@ -22,6 +22,7 @@ import safetensors.torch
 import torch
 import tqdm_loggable.auto as tqdm
 
+from openpi.models_pytorch.attention_lora import summarize_gradient_energy
 from openpi.models_pytorch.attention_lora import transformer_stack
 from openpi.models_pytorch.keep_lora import KeepLoRA
 from openpi.training.libero_cl import LORA_RANK_OPTIONS
@@ -214,19 +215,7 @@ def report_gradient_energy(args, adapter, model, dataset, device, task, source):
     layers = adapter.initialize_from_loss(
         keep_lora_losses(model, dataset, args, stat_seed, device), args.weight_energy, measure_gradient_energy=True
     )
-    groups = {"all": list(layers.values())}
-    for name, values in layers.items():
-        groups.setdefault(transformer_stack(name), []).append(values)
-    summary = {}
-    for group, values in groups.items():
-        raw = sum(layer["raw_energy"] for layer in values)
-        allowed = sum(layer["allowed_energy"] for layer in values)
-        lora = sum(layer["lora_energy"] for layer in values)
-        summary[group] = {
-            "allowed_pct_of_raw": 100 * allowed / raw if raw else None,
-            "lora_pct_of_raw": 100 * lora / raw if raw else None,
-            "lora_pct_of_allowed": 100 * lora / allowed if allowed else None,
-        }
+    summary = summarize_gradient_energy(layers)
     report = {
         "task_position": position,
         "suite_task_id": task["suite_task_id"],

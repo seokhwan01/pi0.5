@@ -24,6 +24,7 @@ import tqdm_loggable.auto as tqdm
 
 from openpi.models_pytorch.attention_lora import Pi05InfLoRA
 from openpi.models_pytorch.attention_lora import VisionInfLoRA
+from openpi.models_pytorch.attention_lora import summarize_gradient_energy
 from openpi.models_pytorch.attention_lora import transformer_stack
 from openpi.training.libero_cl import LORA_RANK_OPTIONS
 from openpi.training.libero_cl import StepBatchSampler
@@ -216,11 +217,73 @@ def resolve_lr_schedule(args, previous_signature):
     return schedule
 
 
+def report_gradient_energy(args, adapter, model, dataset, device, task, source, training_path, signature):
+    checkpoint = torch.load(training_path, map_location="cpu", weights_only=True)
+    if checkpoint["signature"] != signature:
+        raise ValueError("Training checkpoint configuration mismatch")
+    # A stays fixed during a task. Restore it from the saved adapter and measure at zero update.
+    initial_adapter = {
+        name: torch.zeros_like(value) if name.endswith(".lora_B") else value
+        for name, value in checkpoint["adapter"].items()
+    }
+    adapter.load_adapter_state_dict(initial_adapter)
+    position = args.measure_gradients
+    stat_seed = args.seed + position * 100003
+    torch.manual_seed(stat_seed)
+    model.train()
+    logging.info("Measuring InfLoRA gradient energy for task %d on %d batches", position, args.stat_batches)
+    batches = make_loader(dataset, args, 0, args.stat_batches, stat_seed)
+    examples = (observation_from_batch(batch, device) for batch in batches)
+    layers = adapter.measure_inflora_gradient_energy((model(obs, actions).mean() for obs, actions in examples))
+    summary = summarize_gradient_energy(layers)
+    report = {
+        "task_position": position,
+        "suite_task_id": task["suite_task_id"],
+        "source_checkpoint": str(source),
+        "adapter_checkpoint": str(training_path),
+        "stat_batches": args.stat_batches,
+        "stat_seed": stat_seed,
+        "summary": summary,
+        "layers": layers,
+    }
+    if args.gradient_report is not None:
+        path = Path(args.gradient_report).expanduser()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("x") as stream:
+            json.dump(report, stream, indent=2)
+            stream.write("\n")
+        logging.info("Saved gradient energy report to %s", path)
+    print(json.dumps({"task_position": position, "summary": summary}, indent=2))
+
+
 def main(args):
     report = environment_report()
     print(json.dumps(report, indent=2))
     if args.check_environment:
         return
+    measuring = args.measure_gradients is not None
+    if args.gradient_report is not None and not measuring:
+        raise ValueError("--gradient-report requires --measure-gradients")
+    if measuring and args.output is None:
+        raise ValueError("--measure-gradients requires --output to point to an InfLoRA run")
+    if args.output is not None:
+        output = Path(args.output).expanduser().resolve()
+        run_path = output / "run.json"
+    previous_signature = None
+    if args.resume or measuring:
+        if args.output is None or not run_path.is_file():
+            raise FileNotFoundError("No run.json found for the requested run")
+        previous_signature = json.loads(run_path.read_text())
+        if measuring:
+            if previous_signature.get("method", "inflora") != "inflora":
+                raise ValueError("The run must have been trained with InfLoRA")
+            for field in vars(args).keys() & previous_signature.keys():
+                setattr(args, field, previous_signature[field])
+            if args.gradient_report is not None and Path(args.gradient_report).expanduser().exists():
+                raise FileExistsError(f"Gradient energy report already exists: {args.gradient_report}")
+            adapter_path = output / f"task_{args.measure_gradients:02d}" / "training.pt"
+            if not adapter_path.is_file():
+                raise FileNotFoundError(f"The saved InfLoRA direction is missing: {adapter_path}")
     if args.plan is None or args.base_weights is None or args.output is None:
         raise ValueError("--plan, --base-weights and --output are required for training")
     if not report["transformers_replace"]:
@@ -244,15 +307,8 @@ def main(args):
         source = source / "model.safetensors"
     if not source.is_file():
         raise FileNotFoundError(f"Pi0.5 base model.safetensors missing: {source}")
-    output = Path(args.output).expanduser().resolve()
-    run_path = output / "run.json"
-    if output.exists() and not args.resume:
+    if output.exists() and previous_signature is None:
         raise FileExistsError(f"Output exists; use --resume or a new output path: {output}")
-    previous_signature = None
-    if args.resume:
-        if not run_path.is_file():
-            raise FileNotFoundError("No run.json found to resume")
-        previous_signature = json.loads(run_path.read_text())
     if args.inflora_targets is None:
         # Checkpoints created before target selection always used SigLIP only.
         args.inflora_targets = (
@@ -270,6 +326,8 @@ def main(args):
         "method",
         "wandb_enabled",
         "inflora_targets",
+        "measure_gradients",
+        "gradient_report",
     } | LORA_RANK_OPTIONS.keys()
     signature = {key: value for key, value in vars(args).items() if key not in runtime_args}
     signature.update(rank_overrides)
@@ -278,10 +336,10 @@ def main(args):
     if lr_schedule is not None:
         signature["lr_schedule"] = dataclasses.asdict(lr_schedule)
     signature.update(plan_hash=plan_hash, base_weights=str(source), plan=str(plan_path))
-    if args.resume and previous_signature != signature:
+    if previous_signature is not None and previous_signature != signature:
         raise ValueError("Resume settings or task plan differ from the original run")
-    output.mkdir(parents=True, exist_ok=True)
-    if not args.resume:
+    if previous_signature is None:
+        output.mkdir(parents=True, exist_ok=True)
         run_path.write_text(json.dumps(signature, indent=2) + "\n")
 
     random.seed(args.seed)
@@ -322,7 +380,7 @@ def main(args):
     )
 
     start_task, gpm_state = 0, None
-    for position, task in enumerate(plan["tasks"]):
+    for position, task in enumerate(plan["tasks"][: args.measure_gradients]):
         task_dir = output / f"task_{position:02d}"
         completed = task_dir / "completed.json"
         if not completed.exists():
@@ -334,13 +392,15 @@ def main(args):
         if not source.is_file() or not (task_dir / "gpm.pt").is_file():
             raise FileNotFoundError(f"Incomplete completed checkpoint: {task_dir}")
         start_task = position + 1
-    if start_task >= args.stop_after_tasks:
+    if measuring and start_task != args.measure_gradients:
+        raise FileNotFoundError(f"The checkpoint before task {args.measure_gradients} is incomplete")
+    if not measuring and start_task >= args.stop_after_tasks:
         logging.info("Requested tasks are already complete")
         return
 
     learning_rates = None
     warmup = min(args.warmup_steps, args.steps_per_task)
-    if lr_schedule is not None:
+    if lr_schedule is not None and not measuring:
         logging.info("Learning rate schedule: %s", lr_schedule)
         # Compute the shared Optax schedule once on CPU for use by the PyTorch optimizer.
         learning_rates = np.asarray(jax.vmap(lr_schedule.create())(jax.numpy.arange(args.steps_per_task)))
@@ -364,11 +424,11 @@ def main(args):
             rank,
         )
 
-    for position in range(start_task, args.stop_after_tasks):
+    stop_task = start_task + 1 if measuring else args.stop_after_tasks
+    for position in range(start_task, stop_task):
         task_started = time.monotonic()
         task = plan["tasks"][position]
         task_dir = output / f"task_{position:02d}"
-        task_dir.mkdir(exist_ok=True)
         task_config = dataclasses.replace(data_config, sample_indices_path=str(plan_path.parent / task["indices"]))
         dataset = data_loader.create_torch_dataset(task_config, model_config.action_horizon, model_config)
         dataset = data_loader.transform_dataset(dataset, task_config)
@@ -376,6 +436,10 @@ def main(args):
             "Task %d / suite task %d: %s (%d frames)", position, task["suite_task_id"], task["name"], len(dataset)
         )
         training_path = task_dir / "training.pt"
+        if measuring:
+            report_gradient_energy(args, adapter, model, dataset, device, task, source, training_path, signature)
+            return
+        task_dir.mkdir(exist_ok=True)
         optimizer = torch.optim.AdamW(adapter.parameters(), lr=args.lr, weight_decay=0.0)
         start_step = 0
         if args.resume and training_path.exists():
@@ -539,6 +603,14 @@ def parser():
         help="Sync training metrics to Weights & Biases (enabled by default).",
     )
     p.add_argument("--resume", action="store_true")
+    p.add_argument(
+        "--measure-gradients",
+        type=int,
+        choices=range(10),
+        metavar="TASK",
+        help="Measure gradient energy at a task's start",
+    )
+    p.add_argument("--gradient-report", help="Save the gradient energy measurements as JSON")
     p.add_argument("--check-environment", action="store_true")
     return p
 

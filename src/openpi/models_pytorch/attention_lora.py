@@ -27,6 +27,23 @@ def transformer_stack(name):
     return None
 
 
+def summarize_gradient_energy(layers):
+    groups = {"all": list(layers.values())}
+    for name, values in layers.items():
+        groups.setdefault(transformer_stack(name), []).append(values)
+    summary = {}
+    for group, values in groups.items():
+        raw = sum(layer["raw_energy"] for layer in values)
+        allowed = sum(layer["allowed_energy"] for layer in values)
+        lora = sum(layer["lora_energy"] for layer in values)
+        summary[group] = {
+            "allowed_pct_of_raw": 100 * allowed / raw if raw else None,
+            "lora_pct_of_raw": 100 * lora / raw if raw else None,
+            "lora_pct_of_allowed": 100 * lora / allowed if allowed else None,
+        }
+    return summary
+
+
 class DualGPM:
     def __init__(self, basis=None, mode="remove"):
         if mode not in ("remove", "retain"):
@@ -49,6 +66,13 @@ class DualGPM:
         if self.mode == "retain":
             return self.basis
         return torch.linalg.qr(self.basis, mode="complete").Q[:, self.basis.shape[1] :]
+
+    def project_gradient(self, gradient):
+        if self.basis is None:
+            return gradient
+        basis = self.basis.to(dtype=gradient.dtype, device=gradient.device)
+        projected = (gradient @ basis) @ basis.T
+        return gradient - projected if self.mode == "remove" else projected
 
     def initialize_a(self, covariance, rank):
         covariance = covariance.detach().cpu().double()
@@ -171,6 +195,61 @@ class VisionInfLoRA:
 
     def parameters(self):
         return [p.lora_B for layer in self.layers for p in (layer.k_proj, layer.v_proj)]
+
+    def projections(self):
+        for name, layer in zip(self.names, self.layers, strict=True):
+            yield f"{name}.k_proj", layer.k_proj
+            yield f"{name}.v_proj", layer.v_proj
+
+    def estimate_dense_gradients(self, losses):
+        """Average dense K/V gradients on CPU while leaving the adapter frozen."""
+        projections = dict(self.projections())
+        gradients = {
+            name: torch.zeros_like(layer.weight, device="cpu", dtype=torch.float32)
+            for name, layer in projections.items()
+        }
+        for layer in projections.values():
+            layer.weight.requires_grad_(requires_grad=True)
+            layer.lora_B.requires_grad_(requires_grad=False)
+        count = 0
+        try:
+            for loss in losses:
+                if not torch.isfinite(loss):
+                    raise FloatingPointError("Non-finite loss while estimating dense K/V gradients")
+                loss.backward()
+                for name, layer in projections.items():
+                    if layer.weight.grad is not None:
+                        gradients[name].add_(layer.weight.grad.detach().to(device="cpu", dtype=torch.float32))
+                        layer.weight.grad = None
+                count += 1
+        finally:
+            for layer in projections.values():
+                layer.weight.grad = None
+                layer.weight.requires_grad_(requires_grad=False)
+                layer.lora_B.requires_grad_(requires_grad=True)
+        if count == 0:
+            raise ValueError("At least one gradient estimation batch is required")
+        return {name: gradient.div_(count) for name, gradient in gradients.items()}
+
+    def measure_inflora_gradient_energy(self, losses):
+        """Measure the subspace stored in InfLoRA's initialized or restored lora_A."""
+        gradients = self.estimate_dense_gradients(losses)
+        results = {}
+        for name, layer in self.projections():
+            gradient = gradients.pop(name)
+            allowed = self.gpm[name.rsplit(".", 1)[0]].project_gradient(gradient)
+            a = layer.lora_A.detach().to(device="cpu", dtype=gradient.dtype)
+            active_rows = a[torch.any(a != 0, dim=1)]
+            # A is scaled in InfLoRA. Use its orthonormal span to compare captured energy.
+            directions = torch.linalg.qr(active_rows.T, mode="reduced").Q
+            results[name] = {
+                "raw_energy": gradient.square().sum(dtype=torch.float64).item(),
+                "allowed_energy": allowed.square().sum(dtype=torch.float64).item(),
+                "lora_energy": (allowed @ directions).square().sum(dtype=torch.float64).item(),
+                "requested_rank": a.shape[0],
+                "effective_rank": active_rows.shape[0],
+            }
+        return results
 
     @contextlib.contextmanager
     def collect(self):
@@ -296,11 +375,6 @@ class Pi05InfLoRA(VisionInfLoRA):
         stacks = {transformer_stack(name) for name in self.names}
         if stacks != {"SigLIP", "Gemma", "Action Expert"}:
             raise ValueError(f"Expected K/V projections in all three Pi0.5 stacks, found {sorted(stacks)}")
-
-    def projections(self):
-        for name, layer in zip(self.names, self.layers, strict=True):
-            yield f"{name}.k_proj", layer.k_proj
-            yield f"{name}.v_proj", layer.v_proj
 
     @contextlib.contextmanager
     def collect(self):

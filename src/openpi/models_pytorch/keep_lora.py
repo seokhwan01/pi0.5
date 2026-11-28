@@ -41,36 +41,10 @@ class KeepLoRA(Pi05InfLoRA):
 
     def initialize_from_loss(self, losses, weight_energy, *, measure_gradient_energy=False):
         """Estimate dense K/V gradients from the current task, then initialize the low-rank factors."""
-        projections = dict(self.projections())
-        gradients = {
-            name: torch.zeros_like(layer.weight, device="cpu", dtype=torch.float32)
-            for name, layer in projections.items()
-        }
-        for layer in projections.values():
-            layer.weight.requires_grad_(requires_grad=True)
-            layer.lora_B.requires_grad_(requires_grad=False)
-        count = 0
-        try:
-            for loss in losses:
-                if not torch.isfinite(loss):
-                    raise FloatingPointError("Non-finite loss while estimating KeepLoRA gradients")
-                loss.backward()
-                for name, layer in projections.items():
-                    if layer.weight.grad is not None:
-                        gradients[name].add_(layer.weight.grad.detach().to(device="cpu", dtype=torch.float32))
-                        layer.weight.grad = None
-                count += 1
-        finally:
-            for layer in projections.values():
-                layer.weight.grad = None
-                layer.weight.requires_grad_(requires_grad=False)
-                layer.lora_B.requires_grad_(requires_grad=True)
-        if count == 0:
-            raise ValueError("KeepLoRA requires at least one gradient estimation batch")
-
+        gradients = self.estimate_dense_gradients(losses)
         measurements = {} if measure_gradient_energy else None
         with torch.no_grad():
-            for name, layer in projections.items():
+            for name, layer in self.projections():
                 memory = self.gpm[name]
                 if memory.basis is None:
                     weight = layer.weight.detach().to(device="cpu", dtype=torch.float32)
@@ -79,11 +53,8 @@ class KeepLoRA(Pi05InfLoRA):
                     size = int(torch.searchsorted(energy, weight_energy * energy[-1])) + 1 if energy[-1] > 0 else 0
                     memory.basis = vh[:size].T.contiguous().double()
 
-                gradient = gradients.pop(name).div_(count)
-                basis = memory.basis.float()
-                allowed = (gradient @ basis) @ basis.T
-                if memory.mode == "remove":
-                    allowed = gradient - allowed
+                gradient = gradients.pop(name)
+                allowed = memory.project_gradient(gradient)
                 u, singular, vh = torch.linalg.svd(allowed, full_matrices=False)
                 cutoff = torch.linalg.vector_norm(gradient) * 1e-6
                 rank = min(layer.lora_A.shape[0], int((singular > cutoff).sum()))

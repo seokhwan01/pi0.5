@@ -380,6 +380,14 @@ CUDA_VISIBLE_DEVICES=7 uv run --no-sync scripts/train_libero10_inflora.py \
 
 새 실행에서 SigLIP K/V에만 적용하려면 `--inflora-targets vision`을 추가합니다. 기존 InfLoRA 실험을 이어서 학습하려면 `train_libero10_inflora.py`에 같은 출력 경로와 `--resume`을 지정합니다. 저장된 적용 범위가 복원됩니다.
 
+기존 InfLoRA 실행에서도 KeepLoRA와 같은 기준으로 초기 gradient 에너지를 측정할 수 있습니다. 직전 모델과 DualGPM을 읽고, 해당 태스크의 `training.pt`에 저장된 고정 `lora_A`가 gradient를 얼마나 담는지 계산합니다. 아래 예시는 태스크 4를 시작할 때를 측정합니다.
+
+```bash
+CUDA_VISIBLE_DEVICES=6 uv run --no-sync scripts/train_libero10_inflora.py \
+  --output checkpoints/libero10_inflora_all_5tasks --measure-gradients 4 \
+  --gradient-report data/inflora_r10_gradient/task_04.json
+```
+
 ### 4. SeqLoRA + 2% ER
 
 논문의 2% 설정에 맞춰 태스크마다 시작 프레임 100개를 중복 없이 뽑아 실험 폴더의 `replay_indices.npy`에 저장합니다. 첫 태스크는 현재 데이터로만 학습합니다. 이후에는 현재 태스크와 이전 모든 태스크의 버퍼를 1:1로 섞습니다. 예를 들어 태스크 4를 학습할 때 리플레이 후보는 태스크 0~3에서 고른 400개입니다. [ER 논문](https://arxiv.org/html/2603.03818v2#A2.SS1)

@@ -144,3 +144,31 @@ def test_statistics_are_second_moments_and_hooks_are_removed():
     moment = adapter.statistics()[adapter.names[0]]
     forward(model, torch.randn(2, 3, 16, 16))
     torch.testing.assert_close(adapter.statistics()[adapter.names[0]], moment, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(
+    ("mode", "directions", "allowed_energy"), [("remove", None, 169), ("remove", [0], 160), ("retain", [1, 2], 160)]
+)
+def test_inflora_gradient_energy_uses_the_unscaled_adapter_span(mode, directions, allowed_energy):
+    adapter = VisionInfLoRA(tiny_model(), rank=2)
+    gradient = torch.zeros(16, 16)
+    gradient[0, :3] = torch.tensor([3.0, 4.0, 12.0])
+    basis = None if directions is None else torch.eye(16)[:, directions]
+    for name in adapter.names:
+        adapter.gpm[name] = DualGPM(basis, mode)
+    for _, layer in adapter.projections():
+        layer.lora_A[0, 1] = 0.577
+
+    def losses():
+        yield sum((layer.weight * gradient).sum() for _, layer in adapter.projections())
+
+    measurements = adapter.measure_inflora_gradient_energy(losses())
+    for values in measurements.values():
+        assert values == {
+            "raw_energy": 169.0,
+            "allowed_energy": float(allowed_energy),
+            "lora_energy": 16.0,
+            "effective_rank": 1,
+            "requested_rank": 2,
+        }
+    assert all(parameter.requires_grad for parameter in adapter.parameters())
