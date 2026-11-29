@@ -87,19 +87,21 @@ def test_initialization_projection_and_checkpoint(tmp_path):
     torch.testing.assert_close(forward(reference, x), adapted)
 
 
-def collect_toy_features(model, adapter, valid):
+def collect_toy_features(model, adapter, *batches):
+    tokens = batches[0].shape[1]
     observation = SimpleNamespace(
         image_masks={"base_0_rgb": torch.tensor([True]), "right_wrist_0_rgb": torch.tensor([False])},
-        tokenized_prompt_mask=torch.tensor([[True, False]]),
+        tokenized_prompt_mask=torch.tensor([[True] * tokens + [False] * tokens]),
         state=torch.zeros(1, 8),
     )
-    padding = torch.roll(valid, shifts=1, dims=-1) * 100
     with adapter.collect():
-        adapter.set_observation_masks(observation)
-        for x in (valid, valid, padding):
-            model.vision_tower.self_attn.k_proj(x)
-        model.language_model.self_attn.k_proj(torch.cat([valid, valid, padding, valid, padding], dim=1))
-        model.gemma_expert.self_attn.k_proj(valid)
+        for valid in batches:
+            padding = torch.roll(valid, shifts=1, dims=-1) * 100
+            adapter.set_observation_masks(observation)
+            for x in (valid, valid, padding):
+                model.vision_tower.self_attn.k_proj(x)
+            model.language_model.self_attn.k_proj(torch.cat([valid, valid, padding, valid, padding], dim=1))
+            model.gemma_expert.self_attn.k_proj(valid)
 
 
 @pytest.mark.parametrize("adapter_type", [KeepLoRA, Pi05InfLoRA])
@@ -115,6 +117,27 @@ def test_subspace_statistics_exclude_missing_cameras_and_token_padding(adapter_t
     for memory in adapter.gpm.values():
         assert memory.mode == "remove"
         torch.testing.assert_close(memory.basis.abs(), valid.reshape(8, 1).double())
+
+
+@pytest.mark.parametrize(("protection_update", "protected_rank"), [("mtil", 3), ("covariance", 1)])
+def test_keeplora_protection_updates_from_the_selected_feature_statistic(protection_update, protected_rank):
+    model = tiny_model()
+    adapter = KeepLoRA(model, rank=2, protection_update=protection_update)
+    directions = torch.eye(8, dtype=torch.float64)
+    for memory in adapter.gpm.values():
+        memory.basis = directions[:, :1].clone()
+
+    first = directions[:4].float() * torch.tensor([[3.0], [1.0], [1.0], [1.0]])
+    second = first.clone()
+    second[3].neg_()
+    collect_toy_features(model, adapter, first.unsqueeze(0), second.unsqueeze(0))
+    adapter.update_protection(0.95)
+
+    # The last direction cancels in the MTIL feature sum; covariance keeps it but weight 3^4 dominates.
+    expected = directions[:, :protected_rank]
+    for memory in adapter.gpm.values():
+        assert memory.mode == "remove"
+        torch.testing.assert_close(memory.basis @ memory.basis.T, expected @ expected.T)
 
 
 def test_pi05_inflora_shares_kv_basis_freezes_a_and_restores_gpm():

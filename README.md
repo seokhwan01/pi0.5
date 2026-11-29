@@ -336,12 +336,14 @@ CUDA_VISIBLE_DEVICES=6,7 XLA_PYTHON_CLIENT_MEM_FRACTION=0.95 \
 
 SigLIP 27개, Gemma 18개, Action Expert 18개 블록의 Attention K/V에 적용합니다. 각 태스크 시작 시 행동 예측 손실의 gradient에서 사전학습 가중치와 이전 태스크 activation의 주요 방향을 제거합니다. 투영한 gradient로 LoRA를 초기화하고 입력 쪽 `lora_A`를 고정한 채 `lora_B`를 학습합니다. bfloat16을 지원하는 CUDA GPU 한 장을 사용합니다. [KeepLoRA 논문](https://arxiv.org/abs/2601.19659)
 
+새 실행은 원본 MTIL처럼 전치한 activation 배치를 위치별로 누적합니다. 태스크가 끝나면 기존 보호 방향을 제거한 feature 행렬에 직접 SVD를 적용하고 특이값의 제곱으로 새 보호 방향을 고릅니다. `run.json`의 `protection_update`가 `mtil`로 기록됩니다. 기존 공분산 방식으로 시작한 실험은 `--resume`으로 같은 방식을 이어갑니다. MTIL 방식으로 시작하려면 새 출력 폴더를 지정합니다.
+
 ```bash
 CUDA_VISIBLE_DEVICES=7 uv run --no-sync scripts/train_libero10_keeplora.py \
   --batch-size 1 \
   --plan data/libero10_plan/plan.json \
   --base-weights checkpoints/pi05_base_pytorch \
-  --output checkpoints/libero10_keeplora_5tasks \
+  --output checkpoints/libero10_keeplora_mtil_5tasks \
   --stop-after-tasks 5 --steps-per-task 10000 --stat-batches 128
 ```
 

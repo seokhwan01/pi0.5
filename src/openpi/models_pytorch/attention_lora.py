@@ -381,15 +381,32 @@ class Pi05InfLoRA(VisionInfLoRA):
         """Collect one input covariance per attention block with padded tokens excluded."""
         self._sums = {}
         self._counts = {}
+
+        def accumulate(name, x):
+            if x.shape[0] == 0:
+                return
+            if name not in self._sums:
+                self._sums[name] = x.T @ x
+                self._counts[name] = x.shape[0]
+            else:
+                self._sums[name].addmm_(x.T, x)
+                self._counts[name] += x.shape[0]
+
+        with self._collect_inputs(accumulate):
+            yield
+
+    @contextlib.contextmanager
+    def _collect_inputs(self, accumulate, *, preserve_token_positions=False):
         handles = []
 
         def hook(name, inputs):
             x = inputs[0].detach()
             stack = transformer_stack(name)
+            mask = None
             if stack == "SigLIP":
                 camera = self._camera_calls.get(name, 0)
                 self._camera_calls[name] = camera + 1
-                x = x[self._camera_masks[camera]]
+                mask = self._camera_masks[camera]
             elif stack == "Gemma":
                 if self._prefix_mask is None:
                     vision_tokens, remainder = divmod(
@@ -402,16 +419,13 @@ class Pi05InfLoRA(VisionInfLoRA):
                         + [self._language_mask],
                         dim=1,
                     )
-                x = x[self._prefix_mask]
-            x = x.reshape(-1, x.shape[-1]).float()
-            if x.shape[0] == 0:
-                return
-            if name not in self._sums:
-                self._sums[name] = x.T @ x
-                self._counts[name] = x.shape[0]
-            else:
-                self._sums[name].addmm_(x.T, x)
-                self._counts[name] += x.shape[0]
+                mask = self._prefix_mask
+            if mask is not None:
+                if preserve_token_positions:
+                    x = x.masked_fill(~mask.reshape(mask.shape + (1,) * (x.ndim - mask.ndim)), 0)
+                else:
+                    x = x[mask]
+            accumulate(name, x.reshape(-1, x.shape[-1]).float())
 
         try:
             for name, layer in zip(self.names, self.layers, strict=True):

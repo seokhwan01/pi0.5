@@ -302,6 +302,12 @@ def main(args):
     } | LORA_RANK_OPTIONS.keys()
     signature = {key: value for key, value in vars(args).items() if key not in runtime_args}
     signature["method"] = args.method
+    # Checkpoints from before this field used covariance throughout the run.
+    protection_update = (
+        "mtil" if previous_signature is None else previous_signature.get("protection_update", "covariance")
+    )
+    if previous_signature is None or "protection_update" in previous_signature:
+        signature["protection_update"] = protection_update
     signature.update(rank_overrides)
     if lr_schedule is not None:
         signature["lr_schedule"] = dataclasses.asdict(lr_schedule)
@@ -383,7 +389,7 @@ def main(args):
     safetensors.torch.load_model(model, str(source), strict=True)
     model.to(device)
     model.gradient_checkpointing_enable()
-    adapter = KeepLoRA(model, module_ranks, gpm_state)
+    adapter = KeepLoRA(model, module_ranks, gpm_state, protection_update=protection_update)
     logging.info(
         "Training %d B parameters across %d blocks", sum(p.numel() for p in adapter.parameters()), len(adapter.layers)
     )
@@ -516,7 +522,7 @@ def main(args):
 
         threshold = args.threshold_start + (args.threshold_end - args.threshold_start) * position / 10
         adapter.merge()
-        logging.info("Updating KeepLoRA activation subspaces on %d batches", args.stat_batches)
+        logging.info("Updating KeepLoRA activation subspaces (%s) on %d batches", protection_update, args.stat_batches)
         collect_statistics(model, adapter, dataset, args, args.seed + position * 100003, device)
         adapter.update_protection(threshold)
         # Export the ordinary Pi0.5 format: no adapter-aware serving changes needed.
@@ -532,6 +538,7 @@ def main(args):
             "plan_hash": plan_hash,
             "seen_suite_task_ids": [t["suite_task_id"] for t in plan["tasks"][: position + 1]],
             "threshold": threshold,
+            "protection_update": protection_update,
             "steps": args.steps_per_task,
             "source": str(source),
             "gpm": {name: {"mode": g.mode, "rank": g.basis.shape[1]} for name, g in adapter.gpm.items()},

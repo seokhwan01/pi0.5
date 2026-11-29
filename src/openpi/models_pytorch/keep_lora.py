@@ -1,5 +1,7 @@
 """KeepLoRA v1 for the K/V projections of Pi0.5's three transformer stacks."""
 
+import contextlib
+
 import torch
 from torch.nn import functional as F  # noqa: N812
 
@@ -34,6 +36,12 @@ class KeepLoRALinear(InfLoRALinear):
 class KeepLoRA(Pi05InfLoRA):
     projection_type = KeepLoRALinear
     adapter_tensors = ("lora_A", "lora_B", "lora_B_initial")
+
+    def __init__(self, model, rank, gpm_state=None, *, protection_update="mtil"):
+        if protection_update not in ("mtil", "covariance"):
+            raise ValueError(f"Unknown KeepLoRA protection update: {protection_update}")
+        super().__init__(model, rank, gpm_state)
+        self.protection_update = protection_update
 
     def make_gpm(self, gpm_state):
         names = [name for name, _ in self.projections()]
@@ -71,7 +79,73 @@ class KeepLoRA(Pi05InfLoRA):
                 layer.lora_B_initial.copy_(layer.lora_B)
         return measurements
 
+    @contextlib.contextmanager
+    def collect(self):
+        if self.protection_update == "covariance":
+            with super().collect():
+                yield
+            return
+
+        self._sums = {}
+        self._counts = {}
+
+        def accumulate(name, x):
+            # MTIL sums transposed batches by token position. Padding stays in place as zeros.
+            features = x.T.to(device="cpu", copy=True, memory_format=torch.contiguous_format)
+            if name not in self._sums:
+                self._sums[name] = features
+                self._counts[name] = x.shape[0]
+            else:
+                if self._sums[name].shape != features.shape:
+                    raise ValueError(f"KeepLoRA requires fixed batch and token dimensions at {name}")
+                self._sums[name].add_(features)
+                self._counts[name] += x.shape[0]
+
+        with self._collect_inputs(accumulate, preserve_token_positions=True):
+            yield
+
     def update_protection(self, threshold):
-        for name, _, covariance in self._covariances():
+        if self.protection_update == "covariance":
+            for name, _, covariance in self._covariances():
+                for kind in ("k_proj", "v_proj"):
+                    self.gpm[f"{name}.{kind}"].update(covariance, threshold)
+            return
+
+        if not 0 < threshold < 1:
+            raise ValueError("KeepLoRA threshold must be strictly between 0 and 1")
+        self._validate_statistics()
+        for name in self.names:
+            features = self._sums.pop(name).double().div_(self._counts.pop(name))
+            total_energy = features.square().sum()
+            if not torch.isfinite(total_energy):
+                raise ValueError(f"Non-finite KeepLoRA activation statistics at {name}")
             for kind in ("k_proj", "v_proj"):
-                self.gpm[f"{name}.{kind}"].update(covariance, threshold)
+                _update_mtil_subspace(self.gpm[f"{name}.{kind}"], features, total_energy, threshold)
+
+
+def _update_mtil_subspace(memory, features, total_energy, threshold):
+    """Grow the protected basis with principal directions of the residual feature matrix."""
+    if memory.mode != "remove":
+        raise ValueError("MTIL protection requires a checkpoint with a protected basis")
+    basis = memory.basis
+    if total_energy == 0:
+        if basis is None:
+            memory.basis = features[:, :0].clone()
+        return
+    if basis is None:
+        vectors, singular, _ = torch.linalg.svd(features, full_matrices=False)
+        rank = max(1, int((singular.square().cumsum(0) < threshold * total_energy).sum()))
+        memory.basis = vectors[:, :rank].contiguous()
+        return
+    free_rank = features.shape[0] - basis.shape[1]
+    if free_rank == 0:
+        return
+    residual = features - basis @ (basis.T @ features)
+    vectors, singular, _ = torch.linalg.svd(residual, full_matrices=False)
+    energy = singular.square()
+    protected_energy = (total_energy - energy.sum()).clamp_min(0)
+    needed = threshold * total_energy - protected_energy
+    if needed <= 0:
+        return
+    rank = min(free_rank, int(torch.searchsorted(energy.cumsum(0), needed)) + 1)
+    memory.basis = torch.linalg.qr(torch.cat((basis, vectors[:, :rank]), dim=1), mode="reduced").Q
