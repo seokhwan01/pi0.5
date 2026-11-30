@@ -2,6 +2,7 @@ from itertools import islice
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 from openpi import transforms
 from openpi.models import pi0_config
@@ -11,18 +12,22 @@ from openpi.training.libero_er import ReplayBatchSampler
 from openpi.training.libero_er import select_replay_indices
 
 
-def test_fixed_replay_indices_use_each_tasks_actual_frames(tmp_path):
+@pytest.mark.parametrize("samples_per_task", [100, 500])
+def test_fixed_replay_indices_use_each_tasks_actual_frames(tmp_path, samples_per_task):
     tasks = [{"suite_task_id": 4, "indices": "task_04.npy"}, {"suite_task_id": 1, "indices": "task_01.npy"}]
+    frame_count = 600
     for offset, task in enumerate(tasks):
-        np.save(tmp_path / task["indices"], np.arange(240) * 2 + offset)
+        np.save(tmp_path / task["indices"], np.arange(frame_count) * 2 + offset)
     plan_path = tmp_path / "plan.json"
 
-    indices = select_replay_indices(plan_path, tasks, seed=42)
-    np.testing.assert_array_equal(indices, select_replay_indices(plan_path, tasks, seed=42))
-    assert indices.shape == (2, 100)
+    indices = select_replay_indices(plan_path, tasks, seed=42, samples_per_task=samples_per_task)
+    np.testing.assert_array_equal(
+        indices, select_replay_indices(plan_path, tasks, seed=42, samples_per_task=samples_per_task)
+    )
+    assert indices.shape == (2, samples_per_task)
     for offset, row in enumerate(indices):
-        assert len(set(row)) == 100
-        assert set(row) <= set(range(offset, 480, 2))
+        assert len(set(row)) == samples_per_task
+        assert set(row) <= set(range(offset, 2 * frame_count, 2))
 
 
 def test_replay_batches_cycle_each_pool_independently_and_resume():

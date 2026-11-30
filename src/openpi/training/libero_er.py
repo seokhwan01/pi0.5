@@ -5,14 +5,16 @@ import numpy as np
 REPLAY_SAMPLES_PER_TASK = 100
 
 
-def select_replay_indices(plan_path, tasks, seed):
+def select_replay_indices(plan_path, tasks, seed, samples_per_task=REPLAY_SAMPLES_PER_TASK):
+    if samples_per_task <= 0:
+        raise ValueError("Replay samples per task must be positive")
     indices_by_task = []
     for task in tasks:
         indices = np.unique(np.load(plan_path.parent / task["indices"], allow_pickle=False))
-        if len(indices) < REPLAY_SAMPLES_PER_TASK:
-            raise ValueError(f"Task {task['suite_task_id']} has fewer than {REPLAY_SAMPLES_PER_TASK} distinct samples")
+        if len(indices) < samples_per_task:
+            raise ValueError(f"Task {task['suite_task_id']} has fewer than {samples_per_task} distinct samples")
         rng = np.random.default_rng(np.random.SeedSequence([seed, task["suite_task_id"]]))
-        indices_by_task.append(rng.choice(indices, size=REPLAY_SAMPLES_PER_TASK, replace=False))
+        indices_by_task.append(rng.choice(indices, size=samples_per_task, replace=False))
     return np.stack(indices_by_task).astype(np.int64)
 
 
