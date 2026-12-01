@@ -1,4 +1,4 @@
-"""Fixed-size experience replay pools and balanced LIBERO training batches."""
+"""Experience replay pools and balanced LIBERO training batches."""
 
 import numpy as np
 
@@ -8,14 +8,36 @@ REPLAY_SAMPLES_PER_TASK = 100
 def select_replay_indices(plan_path, tasks, seed, samples_per_task=REPLAY_SAMPLES_PER_TASK):
     if samples_per_task <= 0:
         raise ValueError("Replay samples per task must be positive")
+    return np.stack(_select_by_task(plan_path, tasks, seed, lambda _: samples_per_task))
+
+
+def select_replay_indices_by_percent(plan_path, tasks, seed, percent):
+    if not 0 < percent <= 100:
+        raise ValueError("Replay percent must be between 1 and 100")
+    return _select_by_task(plan_path, tasks, seed, lambda size: size * percent // 100)
+
+
+def _select_by_task(plan_path, tasks, seed, sample_count):
     indices_by_task = []
     for task in tasks:
         indices = np.unique(np.load(plan_path.parent / task["indices"], allow_pickle=False))
-        if len(indices) < samples_per_task:
-            raise ValueError(f"Task {task['suite_task_id']} has fewer than {samples_per_task} distinct samples")
+        count = sample_count(len(indices))
+        if not 0 < count <= len(indices):
+            raise ValueError(
+                f"Task {task['suite_task_id']} cannot supply {count} replay samples from {len(indices)} frames"
+            )
         rng = np.random.default_rng(np.random.SeedSequence([seed, task["suite_task_id"]]))
-        indices_by_task.append(rng.choice(indices, size=samples_per_task, replace=False))
-    return np.stack(indices_by_task).astype(np.int64)
+        indices_by_task.append(rng.choice(indices, size=count, replace=False).astype(np.int64, copy=False))
+    return indices_by_task
+
+
+def load_replay_prefix(path, counts, stage):
+    """Read the pools for tasks before this stage from the fixed or proportional layout."""
+    indices = np.load(path, allow_pickle=False)
+    fixed_shape = (len(counts), counts[0]) if len(set(counts)) == 1 else None
+    if indices.shape not in ((sum(counts),), fixed_shape):
+        raise ValueError("Saved replay indices do not match the configured samples per task")
+    return indices.reshape(-1)[: sum(counts[:stage])]
 
 
 class ReplayBatchSampler:

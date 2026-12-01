@@ -9,7 +9,9 @@ from openpi.models import pi0_config
 from openpi.training import config
 from openpi.training import data_loader
 from openpi.training.libero_er import ReplayBatchSampler
+from openpi.training.libero_er import load_replay_prefix
 from openpi.training.libero_er import select_replay_indices
+from openpi.training.libero_er import select_replay_indices_by_percent
 
 
 @pytest.mark.parametrize("samples_per_task", [100, 500])
@@ -28,6 +30,26 @@ def test_fixed_replay_indices_use_each_tasks_actual_frames(tmp_path, samples_per
     for offset, row in enumerate(indices):
         assert len(set(row)) == samples_per_task
         assert set(row) <= set(range(offset, 2 * frame_count, 2))
+    path = tmp_path / "replay_indices.npy"
+    np.save(path, indices)
+    np.testing.assert_array_equal(load_replay_prefix(path, [samples_per_task] * 2, stage=1), indices[0])
+
+
+def test_actual_replay_percent_and_stage_prefix(tmp_path):
+    sizes = [9571, 12702, 10866]
+    tasks = [{"suite_task_id": task, "indices": f"task_{task}.npy"} for task in range(len(sizes))]
+    for task, size in zip(tasks, sizes, strict=True):
+        frames = np.arange(size, dtype=np.int64) + task["suite_task_id"] * 20000
+        np.save(tmp_path / task["indices"], np.concatenate([frames, frames[:10]]))
+
+    pools = select_replay_indices_by_percent(tmp_path / "plan.json", tasks, seed=42, percent=10)
+    counts = [len(pool) for pool in pools]
+    assert counts == [957, 1270, 1086]
+    assert [np.unique(pool).size for pool in pools] == counts
+    path = tmp_path / "replay_indices.npy"
+    np.save(path, np.concatenate(pools))
+    assert load_replay_prefix(path, counts, stage=0).size == 0
+    np.testing.assert_array_equal(load_replay_prefix(path, counts, stage=2), np.concatenate(pools[:2]))
 
 
 def test_replay_batches_cycle_each_pool_independently_and_resume():

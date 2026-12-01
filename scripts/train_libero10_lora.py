@@ -16,7 +16,9 @@ import numpy as np
 
 from openpi.training.libero_cl import load_plan
 from openpi.training.libero_er import REPLAY_SAMPLES_PER_TASK
+from openpi.training.libero_er import load_replay_prefix
 from openpi.training.libero_er import select_replay_indices
+from openpi.training.libero_er import select_replay_indices_by_percent
 
 CONFIG_NAME = "pi05_libero_seq_lora"
 ASSET_ID = "physical-intelligence/libero"
@@ -41,10 +43,10 @@ def parse_args():
     )
     replay.add_argument(
         "--replay-10pct",
-        dest="replay_samples_per_task",
+        dest="replay_percent",
         action="store_const",
-        const=500,
-        help="Store 500 samples per prior task; split the total batch evenly between current and replay.",
+        const=10,
+        help="Store 10%% of each prior task's actual samples, rounded down; mix current and replay evenly.",
     )
     parser.add_argument("--fsdp-devices", type=int, default=1)
     parser.add_argument("--num-workers", type=int, default=0)
@@ -64,7 +66,7 @@ def parse_args():
         parser.error("--exp-name must be a single directory name")
     if min(args.steps_per_task, args.batch_size, args.fsdp_devices, args.save_interval) <= 0 or args.num_workers < 0:
         parser.error("step counts, batch size, and device count must be positive; workers must be nonnegative")
-    if args.replay_samples_per_task and (args.batch_size % 2 or args.seed < 0):
+    if (args.replay_samples_per_task or args.replay_percent) and (args.batch_size % 2 or args.seed < 0):
         parser.error("Experience replay requires an even total batch size and a nonnegative seed")
     if args.stage is not None and args.stage >= args.stop_after_tasks:
         parser.error("stage must precede --stop-after-tasks")
@@ -138,6 +140,43 @@ def make_stage_config(args, plan, run_dir, stage):
     )
 
 
+def prepare_replay(args, tasks, saved_signature):
+    """Choose the buffer format and retain the settings of old 500-sample runs on resume."""
+    fixed_count = args.replay_samples_per_task
+    if args.replay_percent and saved_signature and saved_signature.get("replay_samples_per_task") == 500:
+        fixed_count = 500
+        logging.info("Resuming legacy ER with 500 samples per task")
+    if fixed_count:
+        buffers = None if args.resume else select_replay_indices(args.plan, tasks, args.seed, fixed_count)
+        return {"replay_samples_per_task": fixed_count}, buffers
+    if args.replay_percent:
+        if args.resume:
+            if saved_signature.get("replay_percent") != args.replay_percent:
+                raise ValueError("Cannot resume: the saved experiment has a different replay setting")
+            return {
+                "replay_percent": args.replay_percent,
+                "replay_samples_by_task": saved_signature["replay_samples_by_task"],
+            }, None
+        pools = select_replay_indices_by_percent(args.plan, tasks, args.seed, args.replay_percent)
+        return {
+            "replay_percent": args.replay_percent,
+            "replay_samples_by_task": [len(pool) for pool in pools],
+        }, np.concatenate(pools)
+    return {}, None
+
+
+def replay_counts(settings, num_tasks):
+    if "replay_samples_per_task" in settings:
+        counts = [settings["replay_samples_per_task"]] * num_tasks
+    elif "replay_samples_by_task" in settings:
+        counts = settings["replay_samples_by_task"]
+    else:
+        return []
+    if len(counts) != num_tasks or any(count <= 0 for count in counts):
+        raise ValueError("Saved replay counts do not match the task plan")
+    return counts
+
+
 def train_stage(args, plan, run_dir):
     if args.wandb_enabled:
         os.environ.setdefault("WANDB_RUN_GROUP", args.exp_name)
@@ -149,11 +188,12 @@ def train_stage(args, plan, run_dir):
         raise RuntimeError("JAX did not detect a GPU. Check CUDA_VISIBLE_DEVICES and the JAX CUDA installation.")
     train_config = make_stage_config(args, plan, run_dir, args.stage)
     replay_indices = None
-    if args.replay_samples_per_task and args.stage > 0:
-        buffers = np.load(run_dir / "replay_indices.npy", allow_pickle=False)
-        if buffers.shape != (len(plan["tasks"]), args.replay_samples_per_task):
-            raise ValueError("Saved replay indices do not match the configured samples per task")
-        replay_indices = buffers[: args.stage].reshape(-1)
+    if (args.replay_samples_per_task or args.replay_percent) and args.stage > 0:
+        saved_signature = json.loads((run_dir / "run.json").read_text())
+        counts = replay_counts(saved_signature, len(plan["tasks"]))
+        if not counts:
+            raise ValueError("Saved experiment is missing replay counts")
+        replay_indices = load_replay_prefix(run_dir / "replay_indices.npy", counts, args.stage)
         logging.info(
             "ER has %d prior samples; each batch uses %d current + %d replay",
             len(replay_indices),
@@ -178,25 +218,21 @@ def run_sequence(args, plan, plan_hash, run_dir):
     with FileLock(run_dir.parent / f".{run_dir.name}.lock", timeout=0):
         run_file = run_dir / "run.json"
         replay_file = run_dir / "replay_indices.npy"
+        saved_signature = json.loads(run_file.read_text()) if args.resume else None
+        replay_settings, buffers = prepare_replay(args, plan["tasks"], saved_signature)
         if not args.resume:
-            buffers = (
-                select_replay_indices(args.plan, plan["tasks"], args.seed, args.replay_samples_per_task)
-                if args.replay_samples_per_task
-                else None
-            )
             run_dir.mkdir()
             if buffers is not None:
                 np.save(replay_file, buffers, allow_pickle=False)
-        if args.replay_samples_per_task:
-            signature.update(
-                replay_samples_per_task=args.replay_samples_per_task,
-                replay_indices_sha256=hashlib.sha256(replay_file.read_bytes()).hexdigest(),
-            )
+        if replay_settings:
+            signature.update(replay_settings)
+            signature["replay_indices_sha256"] = hashlib.sha256(replay_file.read_bytes()).hexdigest()
         if args.resume:
-            if not run_file.is_file() or json.loads(run_file.read_text()) != signature:
+            if saved_signature != signature:
                 raise ValueError(f"Cannot resume: settings or task plan do not match {run_file}")
         else:
             write_json(run_file, signature)
+        counts = replay_counts(replay_settings, len(plan["tasks"]))
 
         norm_dir = run_dir / "normalization" / ASSET_ID
         norm_dir.mkdir(parents=True, exist_ok=True)
@@ -215,8 +251,8 @@ def run_sequence(args, plan, plan_hash, run_dir):
                 "checkpoint_step": args.steps_per_task - 1,
                 "policy_config": CONFIG_NAME,
             }
-            if args.replay_samples_per_task:
-                metadata["replay_samples"] = stage * args.replay_samples_per_task
+            if counts:
+                metadata["replay_samples"] = sum(counts[:stage])
             if marker.exists() and (
                 json.loads(marker.read_text()) != metadata or not checkpoint_is_complete(checkpoint)
             ):

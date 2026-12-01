@@ -315,7 +315,7 @@ With torch.compile, inference speed is comparable between JAX and PyTorch.
 | 일반 SeqLoRA | JAX. SigLIP 전체, Gemma와 Action Expert의 Attention·FFN LoRA | 현재 태스크 |
 | KeepLoRA | PyTorch. 세 모듈의 Attention K/V에 KeepLoRA | 현재 태스크 |
 | InfLoRA | PyTorch. 세 모듈의 Attention K/V에 InfLoRA | 현재 태스크 |
-| SeqLoRA + ER | 일반 SeqLoRA와 같은 JAX 모델 설정 | 현재 태스크와 이전 태스크당 100개(2%) 또는 500개(10%) 샘플 |
+| SeqLoRA + ER | 일반 SeqLoRA와 같은 JAX 모델 설정 | 현재 태스크와 이전 태스크당 100개 또는 각 태스크 실제 샘플의 10% |
 
 ### 공통 준비
 
@@ -403,7 +403,7 @@ CUDA_VISIBLE_DEVICES=6,7 XLA_PYTHON_CLIENT_MEM_FRACTION=0.95 \
 
 `--batch-size`는 **합친 뒤의 전체 배치 크기**입니다. 위 명령은 두 번째 태스크부터 매 업데이트에 현재 샘플 1개와 리플레이 샘플 1개를 사용합니다. 배치 크기는 짝수로 지정합니다. ER은 재시작할 때도 저장된 인덱스를 사용합니다.
 
-10% 실험은 태스크당 5,000개를 기준으로 이전 태스크당 500개를 보관합니다. 위 명령의 `--replay-2pct`를 `--replay-10pct`로 바꾸고 `--exp-name seq_lora_er10_5tasks`처럼 새 실험 이름을 사용하세요. 배치는 계속 1:1로 섞습니다.
+`--replay-10pct`는 각 태스크의 실제 샘플 수에서 10%를 계산해 소수점 아래를 버립니다. 예를 들어 샘플이 9,571개면 957개를 보관합니다. 위 명령의 `--replay-2pct`를 `--replay-10pct`로 바꾸고 `--exp-name seq_lora_er10_actual_5tasks`처럼 새 실험 이름을 사용하세요. 배치는 계속 1:1로 섞습니다. 이전에 500개 고정으로 시작한 실험은 `--resume`에서 저장된 500개 설정을 이어갑니다.
 
 네 실험 모두 W&B 기록이 기본으로 켜져 있습니다. 서버에서 W&B에 로그인하고 `WANDB_PROJECT`와 `WANDB_ENTITY`로 프로젝트와 계정을 지정할 수 있습니다. 태스크별 W&B 런 ID는 `wandb_id.txt`에 저장합니다. 업로드를 끄려면 학습 명령에 `--no-wandb-enabled`를 붙입니다. 두 JAX 실험은 각 단계의 `metrics.jsonl`에도 학습 지표를 기록합니다.
 
