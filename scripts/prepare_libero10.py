@@ -10,11 +10,12 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from openpi.shared import normalize
+from openpi.training.libero_cl import LIBERO_CL_SUITES
 from openpi.training.libero_cl import resolve_task_ids
 from openpi.training.libero_cl import suite_task_names
 
 
-def prepare(data_root, output, repo_id, task_order):
+def prepare(data_root, output, repo_id, task_order, suite="libero_10"):
     data_root = Path(data_root).expanduser().resolve()
     output = Path(output).expanduser().resolve()
     if output.exists():
@@ -22,7 +23,7 @@ def prepare(data_root, output, repo_id, task_order):
     if sorted(task_order) != list(range(10)):
         raise ValueError("--task-order must be a permutation of 0 through 9")
     records = [json.loads(line) for line in (data_root / "meta/tasks.jsonl").read_text().splitlines() if line]
-    names = suite_task_names(Path(__file__).resolve().parents[1])
+    names = suite_task_names(Path(__file__).resolve().parents[1], suite)
     ids = resolve_task_ids(records, names)
     paths = sorted((data_root / "data").rglob("*.parquet"))
     if not paths:
@@ -39,7 +40,7 @@ def prepare(data_root, output, repo_id, task_order):
     for suite_id in task_order:
         selected = np.flatnonzero(task_ids == ids[suite_id]).astype(np.int64)
         if not len(selected):
-            raise ValueError(f"No frames for LIBERO-10 task {suite_id}: {names[suite_id]}")
+            raise ValueError(f"No frames for {suite} task {suite_id}: {names[suite_id]}")
         tasks.append((suite_id, selected))
     first = tasks[0][1]
     stats = {}
@@ -59,7 +60,7 @@ def prepare(data_root, output, repo_id, task_order):
     normalize.save(output, stats)
     plan = {
         "version": 1,
-        "suite": "libero_10",
+        "suite": suite,
         "repo_id": repo_id,
         "data_root": str(data_root),
         "normalization": "first_task_only_fixed",
@@ -91,6 +92,7 @@ if __name__ == "__main__":
     parser.add_argument("--data-root", required=True)
     parser.add_argument("--output", required=True)
     parser.add_argument("--repo-id", default="physical-intelligence/libero")
+    parser.add_argument("--suite", choices=LIBERO_CL_SUITES, default="libero_10")
     parser.add_argument("--task-order", type=int, nargs=10, default=list(range(10)))
     args = parser.parse_args()
-    prepare(args.data_root, args.output, args.repo_id, args.task_order)
+    prepare(args.data_root, args.output, args.repo_id, args.task_order, suite=args.suite)

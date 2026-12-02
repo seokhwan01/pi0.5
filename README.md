@@ -444,6 +444,24 @@ python3 scripts/summarize_libero10_cl.py \
   --stages 5 --method 'Pi0.5 + KeepLoRA'
 ```
 
+### LIBERO-Goal에서 학습 및 평가
+
+같은 `data/openpi_libero` 학습 데이터와 `pi05_base_pytorch`를 사용합니다. 이미 내려받은 전체 LIBERO 데이터에는 Goal이 들어 있습니다. Goal의 태스크 번호와 첫 태스크의 정규화 통계는 아래처럼 별도 계획에 저장합니다. `--freeze-vision`은 SigLIP을 고정하고 Gemma와 Action Expert의 K/V에만 LoRA와 보호공간을 적용합니다. 두 방법 모두 이 옵션을 지원합니다.
+
+```bash
+.venv/bin/python scripts/prepare_libero10.py \
+  --suite libero_goal --data-root data/openpi_libero --output data/libero_goal_plan
+
+METHOD=inflora  # KeepLoRA로 학습하려면 keeplora
+CUDA_VISIBLE_DEVICES=7 .venv/bin/python "scripts/train_libero10_${METHOD}.py" \
+  --plan data/libero_goal_plan/plan.json --base-weights checkpoints/pi05_base_pytorch \
+  --output "checkpoints/libero_goal_${METHOD}_vfreeze_3tasks" \
+  --freeze-vision --gemma-rank 16 --action-expert-rank 32 \
+  --stop-after-tasks 3 --steps-per-task 10000 --batch-size 1 --stat-batches 128
+```
+
+기본 순서에서는 Goal의 태스크 0, 1, 2를 학습합니다. 최종 체크포인트 `checkpoints/libero_goal_${METHOD}_vfreeze_3tasks/task_02`를 `--policy.config pi05_libero`로 올리고, 평가 클라이언트에 `--args.task-suite-name libero_goal --args.task-ids 0 1 2`를 지정합니다. 단계별 CL 결과표를 만들려면 각 단계의 결과 JSON을 저장하고 집계기에 Goal 계획과 `--stages 3`을 전달합니다.
+
 ## Troubleshooting
 
 We will collect common issues and their solutions here. If you encounter an issue, please check here first. If you can't find a solution, please file an issue on the repo (see [here](CONTRIBUTING.md) for guidelines).

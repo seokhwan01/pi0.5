@@ -46,3 +46,17 @@ def test_lora_rank_defaults_preserve_saved_ranks_on_resume():
     assert legacy_ranks == dict.fromkeys(ranks, 10)
     assert legacy_overrides == {}
     assert resolve_lora_ranks(parser.parse_args([]), None, vision_only=True) == ({"SigLIP": 10}, {"siglip_rank": 10})
+
+
+def test_freezing_vision_uses_only_gemma_and_action_expert_ranks():
+    parser = argparse.ArgumentParser()
+    add_lora_rank_arguments(parser)
+    args = parser.parse_args(["--freeze-vision"])
+    ranks, overrides = resolve_lora_ranks(args, None, freeze_vision=args.freeze_vision)
+    assert ranks == {"Gemma": 16, "Action Expert": 32}
+    assert overrides == {"gemma_rank": 16, "action_expert_rank": 32}
+
+    with pytest.raises(ValueError, match="cannot be combined"):
+        resolve_lora_ranks(args, None, vision_only=True, freeze_vision=True)
+    with pytest.raises(ValueError, match="SigLIP"):
+        resolve_lora_ranks(parser.parse_args(["--siglip-rank", "10"]), None, freeze_vision=True)

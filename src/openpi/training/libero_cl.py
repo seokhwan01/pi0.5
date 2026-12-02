@@ -1,5 +1,6 @@
-"""Task isolation and fixed normalization for LIBERO-10 continual learning."""
+"""Task isolation and fixed normalization for LIBERO continual learning."""
 
+import argparse
 import ast
 import hashlib
 import json
@@ -7,6 +8,8 @@ from pathlib import Path
 import re
 
 import numpy as np
+
+LIBERO_CL_SUITES = ("libero_10", "libero_goal")
 
 LORA_RANK_OPTIONS = {
     "siglip_rank": "SigLIP",
@@ -20,20 +23,29 @@ def add_lora_rank_arguments(parser):
     parser.add_argument("--rank", type=int, help="Use a common rank instead of the module defaults (10, 16, 32)")
     for option, module in LORA_RANK_OPTIONS.items():
         parser.add_argument(f"--{option.replace('_', '-')}", type=int, help=f"Override the LoRA rank for {module}")
+    parser.add_argument(
+        "--freeze-vision",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Keep SigLIP fully frozen and apply K/V LoRA only to Gemma and Action Expert",
+    )
 
 
-def resolve_lora_ranks(args, previous_signature, *, vision_only=False):
+def resolve_lora_ranks(args, previous_signature, *, vision_only=False, freeze_vision=False):
     """Resolve active ranks and persist the effective per-module defaults for resume."""
+    if vision_only and freeze_vision:
+        raise ValueError("--freeze-vision cannot be combined with --inflora-targets vision")
     saved = previous_signature or {}
     if args.rank is None:
         args.rank = saved.get("rank")
     if args.rank is not None and args.rank <= 0:
         raise ValueError("LoRA rank must be positive")
-    ranks = {
-        module: default if args.rank is None else args.rank
-        for module, default in DEFAULT_LORA_RANKS.items()
-        if not vision_only or module == "SigLIP"
-    }
+    active_modules = dict(DEFAULT_LORA_RANKS)
+    if vision_only:
+        active_modules = {"SigLIP": active_modules["SigLIP"]}
+    elif freeze_vision:
+        active_modules.pop("SigLIP")
+    ranks = {module: default if args.rank is None else args.rank for module, default in active_modules.items()}
     overrides = {}
     for option, module in LORA_RANK_OPTIONS.items():
         requested = getattr(args, option)
@@ -41,7 +53,7 @@ def resolve_lora_ranks(args, previous_signature, *, vision_only=False):
         if rank is None:
             continue
         if module not in ranks:
-            raise ValueError(f"Cannot set a rank for {module} when training SigLIP only")
+            raise ValueError(f"Cannot set a rank for {module} when its LoRA is disabled")
         if rank <= 0:
             raise ValueError(f"LoRA rank for {module} must be positive")
         ranks[module] = rank
@@ -57,7 +69,9 @@ def canonical_instruction(value):
     return " ".join(re.sub(r"[^a-z0-9 ]", " ", value.lower().replace("_", " ")).split())
 
 
-def suite_task_names(repo_root):
+def suite_task_names(repo_root, suite="libero_10"):
+    if suite not in LIBERO_CL_SUITES:
+        raise ValueError(f"Unsupported LIBERO suite: {suite}")
     source = Path(repo_root) / "third_party/libero/libero/libero/benchmark/libero_suite_task_map.py"
     if not source.is_file():
         raise FileNotFoundError("LIBERO submodule missing; run git submodule update --init --recursive")
@@ -65,8 +79,8 @@ def suite_task_names(repo_root):
         if isinstance(node, ast.Assign) and any(
             isinstance(target, ast.Name) and target.id == "libero_task_map" for target in node.targets
         ):
-            return ast.literal_eval(node.value)["libero_10"]
-    raise ValueError("Could not read LIBERO-10 task names")
+            return ast.literal_eval(node.value)[suite]
+    raise ValueError(f"Could not read task names for {suite}")
 
 
 def resolve_task_ids(task_records, names):
@@ -76,8 +90,8 @@ def resolve_task_ids(task_records, names):
         if len(matches) != 1:
             raise ValueError(f"Expected exactly one dataset task matching {name}; found {len(matches)}")
         result.append(int(matches[0]["task_index"]))
-    if len(set(result)) != 10:
-        raise ValueError("LIBERO-10 must map to ten distinct dataset tasks")
+    if len(set(result)) != len(names):
+        raise ValueError("Each suite task must map to a distinct dataset task")
     return result
 
 
@@ -85,11 +99,11 @@ def load_plan(path):
     path = Path(path).resolve()
     raw = path.read_text()
     plan = json.loads(raw)
-    if plan.get("version") != 1 or plan.get("suite") != "libero_10":
-        raise ValueError("Expected a version 1 LIBERO-10 training plan")
+    if plan.get("version") != 1 or plan.get("suite") not in LIBERO_CL_SUITES:
+        raise ValueError("Expected a version 1 LIBERO-Long or LIBERO-Goal training plan")
     ids = [t["suite_task_id"] for t in plan["tasks"]]
     if sorted(ids) != list(range(10)):
-        raise ValueError("Plan must contain each LIBERO-10 task exactly once")
+        raise ValueError("Plan must contain each of the ten suite tasks exactly once")
     for task in plan["tasks"]:
         indices = np.load(path.parent / task["indices"], allow_pickle=False)
         if indices.ndim != 1 or len(indices) == 0 or np.any(indices < 0):

@@ -27,14 +27,26 @@ def forward(model, x):
 
 
 @pytest.mark.parametrize("adapter_type", [KeepLoRA, Pi05InfLoRA])
-def test_kv_adapters_use_their_modules_rank(adapter_type):
+@pytest.mark.parametrize("freeze_vision", [False, True])
+def test_kv_adapters_use_their_modules_rank(adapter_type, freeze_vision):
     ranks = {"SigLIP": 1, "Gemma": 2, "Action Expert": 3}
-    adapter = adapter_type(tiny_model(), rank=ranks)
+    if freeze_vision:
+        del ranks["SigLIP"]
+    model = tiny_model()
+    vision_k = model.vision_tower.self_attn.k_proj
+    vision_v = model.vision_tower.self_attn.v_proj
+    adapter = adapter_type(model, rank=ranks, freeze_vision=freeze_vision)
+    assert {transformer_stack(name) for name in adapter.names} == ranks.keys()
+    if freeze_vision:
+        assert model.vision_tower.self_attn.k_proj is vision_k
+        assert model.vision_tower.self_attn.v_proj is vision_v
+        assert not any(param.requires_grad for param in model.vision_tower.parameters())
+        assert all("vision_tower" not in name for name in adapter.gpm_state_dict())
     for name, projection in adapter.projections():
         rank = ranks[transformer_stack(name)]
         assert projection.lora_A.shape == (rank, 8)
         assert projection.lora_B.shape == (8, rank)
-    restored = adapter_type(tiny_model(), rank=ranks)
+    restored = adapter_type(tiny_model(), rank=ranks, gpm_state=adapter.gpm_state_dict(), freeze_vision=freeze_vision)
     restored.load_adapter_state_dict(adapter.adapter_state_dict())
 
 
@@ -105,9 +117,10 @@ def collect_toy_features(model, adapter, *batches):
 
 
 @pytest.mark.parametrize("adapter_type", [KeepLoRA, Pi05InfLoRA])
-def test_subspace_statistics_exclude_missing_cameras_and_token_padding(adapter_type):
+@pytest.mark.parametrize("freeze_vision", [False, True])
+def test_subspace_statistics_exclude_missing_cameras_and_token_padding(adapter_type, freeze_vision):
     model = tiny_model()
-    adapter = adapter_type(model, rank=2)
+    adapter = adapter_type(model, rank=2, freeze_vision=freeze_vision)
     valid = torch.eye(8)[0].reshape(1, 1, 8)
     collect_toy_features(model, adapter, valid)
     if isinstance(adapter, KeepLoRA):

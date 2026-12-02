@@ -1,4 +1,4 @@
-"""Single-GPU Pi0.5 InfLoRA continual training on LIBERO-10."""
+"""Single-GPU Pi0.5 InfLoRA continual training on LIBERO-Long or LIBERO-Goal."""
 
 import argparse
 import contextlib
@@ -106,7 +106,7 @@ def atomic_torch_save(value, path):
 
 
 @contextlib.contextmanager
-def wandb_task(args, task_dir, task, module_ranks):
+def wandb_task(args, task_dir, task, module_ranks, suite):
     if not args.wandb_enabled or os.environ.get("WANDB_MODE") == "disabled":
         yield None
         return
@@ -122,10 +122,11 @@ def wandb_task(args, task_dir, task, module_ranks):
         name=f"{run_name}/{task_dir.name}",
         config={
             "method": args.method,
-            "suite": "libero_10",
+            "suite": suite,
             "suite_task_id": task["suite_task_id"],
             "rank": args.rank,
             "module_ranks": module_ranks,
+            "freeze_vision": args.freeze_vision,
             "batch_size": args.batch_size,
             "steps_per_task": args.steps_per_task,
             "stat_batches": args.stat_batches,
@@ -316,7 +317,11 @@ def main(args):
         )
     lr_schedule = resolve_lr_schedule(args, previous_signature)
     full_model = args.inflora_targets == "all"
-    module_ranks, rank_overrides = resolve_lora_ranks(args, previous_signature, vision_only=not full_model)
+    if args.freeze_vision is None:
+        args.freeze_vision = (previous_signature or {}).get("freeze_vision", False)
+    module_ranks, rank_overrides = resolve_lora_ranks(
+        args, previous_signature, vision_only=not full_model, freeze_vision=args.freeze_vision
+    )
     runtime_args = {
         "resume",
         "stop_after_tasks",
@@ -328,9 +333,12 @@ def main(args):
         "inflora_targets",
         "measure_gradients",
         "gradient_report",
+        "freeze_vision",
     } | LORA_RANK_OPTIONS.keys()
     signature = {key: value for key, value in vars(args).items() if key not in runtime_args}
     signature.update(rank_overrides)
+    if args.freeze_vision:
+        signature["freeze_vision"] = True
     if args.inflora_targets == "all" or previous_signature is None or "inflora_targets" in previous_signature:
         signature.update(method=args.method, inflora_targets=args.inflora_targets)
     if lr_schedule is not None:
@@ -412,7 +420,10 @@ def main(args):
     safetensors.torch.load_model(model, str(source), strict=True)
     model.to(device)
     model.gradient_checkpointing_enable()
-    adapter = (Pi05InfLoRA if full_model else VisionInfLoRA)(model, module_ranks, gpm_state)
+    if full_model:
+        adapter = Pi05InfLoRA(model, module_ranks, gpm_state, freeze_vision=args.freeze_vision)
+    else:
+        adapter = VisionInfLoRA(model, module_ranks, gpm_state)
     logging.info(
         "Training %d B parameters across %d blocks", sum(p.numel() for p in adapter.parameters()), len(adapter.layers)
     )
@@ -462,7 +473,7 @@ def main(args):
         model.train()
         loader = make_loader(dataset, args, start_step, args.steps_per_task, args.seed + position * 100003 + 1)
         with (
-            wandb_task(args, task_dir, task, module_ranks) as run,
+            wandb_task(args, task_dir, task, module_ranks, plan["suite"]) as run,
             tqdm.tqdm(
                 loader,
                 desc=f"task_{position:02d}",
@@ -550,6 +561,7 @@ def main(args):
         shutil.copy2(plan_path, task_dir / "plan.json")
         metadata = {
             "position": position,
+            "suite": plan["suite"],
             "suite_task_id": task["suite_task_id"],
             "plan_hash": plan_hash,
             "seen_suite_task_ids": [t["suite_task_id"] for t in plan["tasks"][: position + 1]],

@@ -37,10 +37,10 @@ class KeepLoRA(Pi05InfLoRA):
     projection_type = KeepLoRALinear
     adapter_tensors = ("lora_A", "lora_B", "lora_B_initial")
 
-    def __init__(self, model, rank, gpm_state=None, *, protection_update="mtil"):
+    def __init__(self, model, rank, gpm_state=None, *, protection_update="mtil", freeze_vision=False):
         if protection_update not in ("mtil", "covariance"):
             raise ValueError(f"Unknown KeepLoRA protection update: {protection_update}")
-        super().__init__(model, rank, gpm_state)
+        super().__init__(model, rank, gpm_state, freeze_vision=freeze_vision)
         self.protection_update = protection_update
 
     def make_gpm(self, gpm_state):

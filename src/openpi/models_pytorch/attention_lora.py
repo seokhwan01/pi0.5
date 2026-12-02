@@ -364,17 +364,19 @@ class VisionInfLoRA:
 
 
 class Pi05InfLoRA(VisionInfLoRA):
-    """Share an activation-based InfLoRA subspace across K/V in each Pi0.5 attention block."""
+    """Share an activation-based InfLoRA subspace across K/V in each selected Pi0.5 attention block."""
 
-    @staticmethod
-    def is_target(name):
-        return name.endswith(".self_attn") and transformer_stack(name) is not None
+    def is_target(self, name):
+        return name.endswith(".self_attn") and transformer_stack(name) in self._target_stacks
 
-    def __init__(self, model, rank, gpm_state=None):
+    def __init__(self, model, rank, gpm_state=None, *, freeze_vision=False):
+        self._target_stacks = {"Gemma", "Action Expert"}
+        if not freeze_vision:
+            self._target_stacks.add("SigLIP")
         super().__init__(model, rank, gpm_state)
         stacks = {transformer_stack(name) for name in self.names}
-        if stacks != {"SigLIP", "Gemma", "Action Expert"}:
-            raise ValueError(f"Expected K/V projections in all three Pi0.5 stacks, found {sorted(stacks)}")
+        if stacks != self._target_stacks:
+            raise ValueError(f"Expected K/V projections in {sorted(self._target_stacks)}, found {sorted(stacks)}")
 
     @contextlib.contextmanager
     def collect(self):

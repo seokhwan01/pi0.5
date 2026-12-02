@@ -1,4 +1,4 @@
-"""Summarize LIBERO-10 stage rollouts with OrthoSkillVLA's CL metrics."""
+"""Summarize LIBERO-Long or LIBERO-Goal rollouts with OrthoSkillVLA's CL metrics."""
 
 import argparse
 import csv
@@ -7,12 +7,12 @@ from pathlib import Path
 from statistics import fmean
 
 
-def read_stage_results(path, expected_ids):
+def read_stage_results(path, expected_ids, suite="libero_10"):
     if not path.is_file():
         raise FileNotFoundError(f"Missing rollout results: {path}")
     data = json.loads(path.read_text())
-    if data["suite"] != "libero_10":
-        raise ValueError(f"{path}: expected suite libero_10")
+    if data["suite"] != suite:
+        raise ValueError(f"{path}: expected suite {suite}")
 
     tasks = data["tasks"]
     ids = [task["task_id"] for task in tasks]
@@ -46,15 +46,17 @@ def cl_metrics(matrix):
 
 def write_report(plan_path, results_dir, output_dir, stages, method):
     plan = json.loads(plan_path.read_text())
+    suite = plan.get("suite")
     task_order = [task["suite_task_id"] for task in plan["tasks"]]
-    if plan.get("suite") != "libero_10" or sorted(task_order) != list(range(10)):
-        raise ValueError("Expected a LIBERO-10 plan with ten distinct suite task IDs")
+    suite_labels = {"libero_10": "LIBERO-10", "libero_goal": "LIBERO-Goal"}
+    if suite not in suite_labels or sorted(task_order) != list(range(10)):
+        raise ValueError("Expected a LIBERO-Long or LIBERO-Goal plan with ten distinct suite task IDs")
     task_order = task_order[:stages]
     matrix = []
     settings = None
     for stage in range(stages):
         path = results_dir / f"task_{stage:02d}.json"
-        rates, trials, evaluation = read_stage_results(path, task_order[: stage + 1])
+        rates, trials, evaluation = read_stage_results(path, task_order[: stage + 1], suite)
         if not matrix:
             settings = (trials, evaluation)
         elif settings != (trials, evaluation):
@@ -76,7 +78,7 @@ def write_report(plan_path, results_dir, output_dir, stages, method):
     scores = ["—" if value is None else f"{value:.4f}" for value in metrics.values()]
     scores[-1] = f"{100 * metrics['Final SR']:.2f}"
     summary = [
-        f"LIBERO-10 · {stages}/10 stages · {settings[0]} rollouts per cell",
+        f"{suite_labels[suite]} · {stages}/10 stages · {settings[0]} rollouts per cell",
         f"Suite task ID order: {task_order}",
         "",
         "| Method | FWT ↑ | NBT ↓ | AUC ↑ | Final SR (%) ↑ |",
