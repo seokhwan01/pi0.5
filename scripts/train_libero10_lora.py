@@ -48,6 +48,11 @@ def parse_args():
         const=10,
         help="Store 10%% of each prior task's actual samples, rounded down; mix current and replay evenly.",
     )
+    replay.add_argument(
+        "--replay-samples-per-task",
+        type=int,
+        help="Store a fixed number of samples per prior task; mix current and replay evenly.",
+    )
     parser.add_argument("--fsdp-devices", type=int, default=1)
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--save-interval", type=int, default=1000)
@@ -66,6 +71,8 @@ def parse_args():
         parser.error("--exp-name must be a single directory name")
     if min(args.steps_per_task, args.batch_size, args.fsdp_devices, args.save_interval) <= 0 or args.num_workers < 0:
         parser.error("step counts, batch size, and device count must be positive; workers must be nonnegative")
+    if args.replay_samples_per_task is not None and args.replay_samples_per_task <= 0:
+        parser.error("--replay-samples-per-task must be positive")
     if (args.replay_samples_per_task or args.replay_percent) and (args.batch_size % 2 or args.seed < 0):
         parser.error("Experience replay requires an even total batch size and a nonnegative seed")
     if args.stage is not None and args.stage >= args.stop_after_tasks:

@@ -14,10 +14,10 @@ from openpi.training.libero_er import select_replay_indices
 from openpi.training.libero_er import select_replay_indices_by_percent
 
 
-@pytest.mark.parametrize("samples_per_task", [100, 500])
+@pytest.mark.parametrize("samples_per_task", [100, 500, 1000])
 def test_fixed_replay_indices_use_each_tasks_actual_frames(tmp_path, samples_per_task):
     tasks = [{"suite_task_id": 4, "indices": "task_04.npy"}, {"suite_task_id": 1, "indices": "task_01.npy"}]
-    frame_count = 600
+    frame_count = 1200
     for offset, task in enumerate(tasks):
         np.save(tmp_path / task["indices"], np.arange(frame_count) * 2 + offset)
     plan_path = tmp_path / "plan.json"

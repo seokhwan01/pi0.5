@@ -405,6 +405,8 @@ CUDA_VISIBLE_DEVICES=6,7 XLA_PYTHON_CLIENT_MEM_FRACTION=0.95 \
 
 `--replay-10pct`는 각 태스크의 실제 샘플 수에서 10%를 계산해 소수점 아래를 버립니다. 예를 들어 샘플이 9,571개면 957개를 보관합니다. 위 명령의 `--replay-2pct`를 `--replay-10pct`로 바꾸고 `--exp-name seq_lora_er10_actual_5tasks`처럼 새 실험 이름을 사용하세요. 배치는 계속 1:1로 섞습니다. 이전에 500개 고정으로 시작한 실험은 `--resume`에서 저장된 500개 설정을 이어갑니다.
 
+태스크마다 1,000개로 고정하려면 `--replay-samples-per-task 1000 --exp-name seq_lora_er1000_5tasks`를 사용합니다. 태스크 04를 학습할 때는 이전 네 태스크의 샘플 총 4,000개가 리플레이 후보입니다.
+
 네 실험 모두 W&B 기록이 기본으로 켜져 있습니다. 서버에서 W&B에 로그인하고 `WANDB_PROJECT`와 `WANDB_ENTITY`로 프로젝트와 계정을 지정할 수 있습니다. 태스크별 W&B 런 ID는 `wandb_id.txt`에 저장합니다. 업로드를 끄려면 학습 명령에 `--no-wandb-enabled`를 붙입니다. 두 JAX 실험은 각 단계의 `metrics.jsonl`에도 학습 지표를 기록합니다.
 
 ### 서버 추론과 로컬 평가
