@@ -50,11 +50,17 @@ def prepare(data_root, output, repo_id, task_order, suite="libero_10"):
             raise ValueError(f"Expected finite LIBERO {key} vectors of width {width}")
         if len(values) < 2:
             raise ValueError("At least two first-task frames are required")
+        q01, q99 = np.quantile(values, (0.01, 0.99), axis=0)
+        # Some tasks keep the gripper at one endpoint for the entire demonstration.
+        # Use the LIBERO command range when the first task cannot provide a usable span.
+        if key == "actions" and q99[-1] - q01[-1] <= 1e-6:
+            q01[-1], q99[-1] = -1.0, 1.0
+            print("Using the LIBERO gripper command range [-1, 1] for normalization.")
         stats[key] = normalize.NormStats(
             mean=values.mean(0),
             std=values.std(0),
-            q01=np.quantile(values, 0.01, axis=0),
-            q99=np.quantile(values, 0.99, axis=0),
+            q01=q01,
+            q99=q99,
         )
     output.mkdir(parents=True)
     normalize.save(output, stats)
@@ -84,7 +90,7 @@ def prepare(data_root, output, repo_id, task_order, suite="libero_10"):
     print(f"Prepared {output / 'plan.json'}")
     for task in plan["tasks"]:
         print(f"Task {task['suite_task_id']}: {task['num_frames']} frames | {task['name']}")
-    print("Normalization uses only the first task and remains fixed for all later tasks and evaluations.")
+    print("Normalization is fixed for all later tasks and evaluations.")
 
 
 if __name__ == "__main__":

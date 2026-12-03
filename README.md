@@ -448,6 +448,8 @@ python3 scripts/summarize_libero10_cl.py \
 
 같은 `data/openpi_libero` 학습 데이터와 `pi05_base_pytorch`를 사용합니다. 이미 내려받은 전체 LIBERO 데이터에는 Goal이 들어 있습니다. Goal의 태스크 번호와 첫 태스크의 정규화 통계는 아래처럼 별도 계획에 저장합니다. `--freeze-vision`은 SigLIP을 고정하고 Gemma와 Action Expert의 K/V에만 LoRA와 보호공간을 적용합니다. 두 방법 모두 이 옵션을 지원합니다.
 
+첫 태스크의 그리퍼 분위수 범위가 0에 가까우면 LIBERO의 명령 범위 `[-1, 1]`을 사용합니다. 이미 만든 계획에서 두 그리퍼 분위수가 같다면 새 경로에 계획을 만들고 베이스 체크포인트부터 다시 학습합니다.
+
 ```bash
 .venv/bin/python scripts/prepare_libero10.py \
   --suite libero_goal --data-root data/openpi_libero --output data/libero_goal_plan

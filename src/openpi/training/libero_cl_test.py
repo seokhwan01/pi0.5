@@ -1,13 +1,20 @@
 import argparse
+import json
 
 import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
+from openpi.shared import normalize
 from openpi.training.libero_cl import StepBatchSampler
 from openpi.training.libero_cl import add_lora_rank_arguments
 from openpi.training.libero_cl import canonical_instruction
+from openpi.training.libero_cl import load_plan
 from openpi.training.libero_cl import resolve_lora_ranks
 from openpi.training.libero_cl import resolve_task_ids
+from openpi.transforms import Normalize
+from scripts import prepare_libero10
 
 
 def test_suite_ids_are_not_assumed_to_equal_dataset_ids():
@@ -60,3 +67,28 @@ def test_freezing_vision_uses_only_gemma_and_action_expert_ranks():
         resolve_lora_ranks(args, None, vision_only=True, freeze_vision=True)
     with pytest.raises(ValueError, match="SigLIP"):
         resolve_lora_ranks(parser.parse_args(["--siglip-rank", "10"]), None, freeze_vision=True)
+
+
+def test_goal_plan_normalizes_both_gripper_commands_when_first_task_has_only_one(tmp_path, monkeypatch):
+    names = [f"do task {i}" for i in range(10)]
+    monkeypatch.setattr(prepare_libero10, "suite_task_names", lambda _root, _suite: names)
+    dataset = tmp_path / "dataset"
+    (dataset / "data").mkdir(parents=True)
+    (dataset / "meta").mkdir()
+    (dataset / "meta/tasks.jsonl").write_text(
+        "\n".join(json.dumps({"task_index": i, "task": name}) for i, name in enumerate(names))
+    )
+    actions = [[0.0] * 6 + [-1.0], [0.5] * 6 + [-1.0]] + [[1.0] * 7] * 18
+    table = pa.table(
+        {"index": range(20), "task_index": np.repeat(range(10), 2), "state": [[0.0] * 8] * 20, "actions": actions}
+    )
+    pq.write_table(table, dataset / "data/episodes.parquet")
+
+    output = tmp_path / "plan"
+    prepare_libero10.prepare(dataset, output, "physical-intelligence/libero", list(range(10)), suite="libero_goal")
+    plan, _ = load_plan(output / "plan.json")
+    assert plan["suite"] == "libero_goal"
+    stats = normalize.load(output)
+    np.testing.assert_allclose(stats["actions"].q99[:6], 0.495)
+    normalized = Normalize(stats, use_quantiles=True)({"actions": np.asarray([actions[0], actions[-1]])})
+    np.testing.assert_allclose(normalized["actions"][:, -1], [-1.0, 1.0], atol=1e-6)
