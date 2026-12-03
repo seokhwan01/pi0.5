@@ -26,10 +26,14 @@ from openpi.models_pytorch.attention_lora import summarize_gradient_energy
 from openpi.models_pytorch.attention_lora import transformer_stack
 from openpi.models_pytorch.keep_lora import KeepLoRA
 from openpi.training.libero_cl import LORA_RANK_OPTIONS
+from openpi.training.libero_cl import PROTECTION_THRESHOLD_OPTIONS
 from openpi.training.libero_cl import StepBatchSampler
 from openpi.training.libero_cl import add_lora_rank_arguments
+from openpi.training.libero_cl import add_protection_threshold_arguments
 from openpi.training.libero_cl import load_plan
 from openpi.training.libero_cl import resolve_lora_ranks
+from openpi.training.libero_cl import resolve_protection_threshold_overrides
+from openpi.training.libero_cl import task_protection_thresholds
 
 
 def environment_report():
@@ -95,7 +99,7 @@ def atomic_torch_save(value, path):
 
 
 @contextlib.contextmanager
-def wandb_task(args, task_dir, task, module_ranks, suite):
+def wandb_task(args, task_dir, task, module_ranks, suite, thresholds):
     if not args.wandb_enabled or os.environ.get("WANDB_MODE") == "disabled":
         yield None
         return
@@ -115,6 +119,7 @@ def wandb_task(args, task_dir, task, module_ranks, suite):
             "suite_task_id": task["suite_task_id"],
             "rank": args.rank,
             "module_ranks": module_ranks,
+            "protection_thresholds": thresholds,
             "freeze_vision": args.freeze_vision,
             "batch_size": args.batch_size,
             "steps_per_task": args.steps_per_task,
@@ -273,10 +278,6 @@ def main(args):
         raise ValueError("Batch counts, training steps and save interval must be positive")
     if not 1 <= args.stop_after_tasks <= 10 or args.num_workers < 0:
         raise ValueError("stop-after-tasks must be 1..10 and num-workers must be nonnegative")
-    if not 0 < args.threshold_start <= args.threshold_end <= 1:
-        raise ValueError("Require 0 < threshold-start <= threshold-end <= 1")
-    if args.threshold_start == 1:
-        raise ValueError("threshold-start must be < 1")
     if not 0 < args.weight_energy < 1:
         raise ValueError("weight-energy must be strictly between 0 and 1")
     plan_path = Path(args.plan).expanduser().resolve()
@@ -292,6 +293,7 @@ def main(args):
     if args.freeze_vision is None:
         args.freeze_vision = (previous_signature or {}).get("freeze_vision", False)
     module_ranks, rank_overrides = resolve_lora_ranks(args, previous_signature, freeze_vision=args.freeze_vision)
+    threshold_overrides = resolve_protection_threshold_overrides(args, previous_signature, module_ranks)
     runtime_args = {
         "resume",
         "stop_after_tasks",
@@ -303,7 +305,9 @@ def main(args):
         "measure_gradients",
         "gradient_report",
         "freeze_vision",
-    } | LORA_RANK_OPTIONS.keys()
+        *LORA_RANK_OPTIONS,
+        *PROTECTION_THRESHOLD_OPTIONS,
+    }
     signature = {key: value for key, value in vars(args).items() if key not in runtime_args}
     signature["method"] = args.method
     if args.freeze_vision:
@@ -315,6 +319,7 @@ def main(args):
     if previous_signature is None or "protection_update" in previous_signature:
         signature["protection_update"] = protection_update
     signature.update(rank_overrides)
+    signature.update(threshold_overrides)
     if lr_schedule is not None:
         signature["lr_schedule"] = dataclasses.asdict(lr_schedule)
     signature.update(plan_hash=plan_hash, base_weights=str(source), plan=str(plan_path))
@@ -413,6 +418,7 @@ def main(args):
     for position in range(start_task, stop_task):
         task_started = time.monotonic()
         task = plan["tasks"][position]
+        threshold, thresholds = task_protection_thresholds(args, threshold_overrides, module_ranks, position)
         task_dir = output / f"task_{position:02d}"
         task_config = dataclasses.replace(data_config, sample_indices_path=str(plan_path.parent / task["indices"]))
         dataset = data_loader.create_torch_dataset(task_config, model_config.action_horizon, model_config)
@@ -455,7 +461,7 @@ def main(args):
         model.train()
         loader = make_loader(dataset, args, start_step, args.steps_per_task, args.seed + position * 100003 + 1)
         with (
-            wandb_task(args, task_dir, task, module_ranks, plan["suite"]) as run,
+            wandb_task(args, task_dir, task, module_ranks, plan["suite"], thresholds) as run,
             tqdm.tqdm(
                 loader,
                 desc=f"task_{position:02d}",
@@ -528,11 +534,15 @@ def main(args):
                 if (step + 1) % args.save_interval == 0 or step + 1 == args.steps_per_task:
                     save_training(adapter, optimizer, step + 1, signature, training_path)
 
-        threshold = args.threshold_start + (args.threshold_end - args.threshold_start) * position / 10
         adapter.merge()
-        logging.info("Updating KeepLoRA activation subspaces (%s) on %d batches", protection_update, args.stat_batches)
+        logging.info(
+            "Updating KeepLoRA activation subspaces (%s) on %d batches: %s",
+            protection_update,
+            args.stat_batches,
+            thresholds,
+        )
         collect_statistics(model, adapter, dataset, args, args.seed + position * 100003, device)
-        adapter.update_protection(threshold)
+        adapter.update_protection(thresholds)
         # Export the ordinary Pi0.5 format: no adapter-aware serving changes needed.
         with adapter.merged_model():
             safetensors.torch.save_model(model, str(task_dir / "model.safetensors.tmp"))
@@ -547,6 +557,7 @@ def main(args):
             "plan_hash": plan_hash,
             "seen_suite_task_ids": [t["suite_task_id"] for t in plan["tasks"][: position + 1]],
             "threshold": threshold,
+            "protection_thresholds": thresholds,
             "protection_update": protection_update,
             "steps": args.steps_per_task,
             "source": str(source),
@@ -581,8 +592,7 @@ def parser():
     p.add_argument("--stat-batches", type=int, default=128)
     p.add_argument("--lr", type=float, help="Peak learning rate (new run default: 5e-4)")
     p.add_argument("--warmup-steps", type=int, help="Learning rate warmup steps (new run default: 100)")
-    p.add_argument("--threshold-start", type=float, default=0.95)
-    p.add_argument("--threshold-end", type=float, default=1.0)
+    add_protection_threshold_arguments(p)
     p.add_argument("--save-interval", type=int, default=500)
     p.add_argument("--num-workers", type=int, default=0)
     p.add_argument("--cpu-threads", type=int, default=8)

@@ -306,9 +306,19 @@ class VisionInfLoRA:
                 projection.lora_A.copy_(a)
                 projection.lora_B.zero_()
 
+    def _layer_thresholds(self, threshold):
+        if isinstance(threshold, Mapping):
+            thresholds = {name: threshold[transformer_stack(name)] for name in self.names}
+        else:
+            thresholds = dict.fromkeys(self.names, threshold)
+        if any(not 0 < value < 1 for value in thresholds.values()):
+            raise ValueError("Protection thresholds must be strictly between 0 and 1")
+        return thresholds
+
     def update_gpm(self, statistics, threshold):
+        thresholds = self._layer_thresholds(threshold)
         for name, _, covariance in self._covariances(statistics):
-            self.gpm[name].update(covariance, threshold)
+            self.gpm[name].update(covariance, thresholds[name])
 
     def gpm_state_dict(self):
         return {name: gpm.state_dict() for name, gpm in self.gpm.items()}

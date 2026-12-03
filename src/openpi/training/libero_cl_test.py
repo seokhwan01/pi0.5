@@ -9,10 +9,13 @@ import pytest
 from openpi.shared import normalize
 from openpi.training.libero_cl import StepBatchSampler
 from openpi.training.libero_cl import add_lora_rank_arguments
+from openpi.training.libero_cl import add_protection_threshold_arguments
 from openpi.training.libero_cl import canonical_instruction
 from openpi.training.libero_cl import load_plan
 from openpi.training.libero_cl import resolve_lora_ranks
+from openpi.training.libero_cl import resolve_protection_threshold_overrides
 from openpi.training.libero_cl import resolve_task_ids
+from openpi.training.libero_cl import task_protection_thresholds
 from openpi.transforms import Normalize
 from scripts import prepare_libero10
 
@@ -67,6 +70,27 @@ def test_freezing_vision_uses_only_gemma_and_action_expert_ranks():
         resolve_lora_ranks(args, None, vision_only=True, freeze_vision=True)
     with pytest.raises(ValueError, match="SigLIP"):
         resolve_lora_ranks(parser.parse_args(["--siglip-rank", "10"]), None, freeze_vision=True)
+
+
+def test_protection_threshold_override_preserves_the_schedule_and_resume_settings():
+    parser = argparse.ArgumentParser()
+    add_protection_threshold_arguments(parser)
+    ranks = {"Gemma": 16, "Action Expert": 32}
+    defaults = parser.parse_args([])
+    assert resolve_protection_threshold_overrides(defaults, None, ranks) == {}
+    args = parser.parse_args(["--action-expert-threshold", "0.99"])
+    saved = resolve_protection_threshold_overrides(args, None, ranks)
+    assert saved == {"action_expert_threshold": 0.99}
+    assert resolve_protection_threshold_overrides(defaults, saved, ranks) == saved
+    assert task_protection_thresholds(args, saved, ranks, position=1) == (
+        0.955,
+        {"Gemma": 0.955, "Action Expert": 0.99},
+    )
+
+    with pytest.raises(ValueError, match="disabled"):
+        resolve_protection_threshold_overrides(parser.parse_args(["--siglip-threshold", "0.99"]), None, ranks)
+    with pytest.raises(ValueError, match="strictly between"):
+        resolve_protection_threshold_overrides(parser.parse_args(["--gemma-threshold", "1"]), None, ranks)
 
 
 def test_goal_plan_normalizes_both_gripper_commands_when_first_task_has_only_one(tmp_path, monkeypatch):

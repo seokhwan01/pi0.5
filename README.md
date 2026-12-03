@@ -466,6 +466,8 @@ CUDA_VISIBLE_DEVICES=7 .venv/bin/python "scripts/train_libero10_${METHOD}.py" \
 
 기본 순서에서는 Goal의 태스크 0, 1, 2를 학습합니다. 최종 체크포인트 `checkpoints/libero_goal_${METHOD}_vfreeze_3tasks/task_02`를 `--policy.config pi05_libero`로 올리고, 평가 클라이언트에 `--args.task-suite-name libero_goal --args.task-ids 0 1 2`를 지정합니다. 단계별 CL 결과표를 만들려면 각 단계의 결과 JSON을 저장하고 집계기에 Goal 계획과 `--stages 3`을 전달합니다.
 
+두 학습 스크립트에서 `--action-expert-threshold 0.99`를 추가하면 Action Expert의 이전 태스크 보호 임계값만 `0.99`로 고정합니다. `--gemma-threshold`, `--siglip-threshold`도 모듈별 고정값을 지정합니다. 옵션을 생략한 모듈에는 `--threshold-start`와 `--threshold-end`의 공통 스케줄을 적용합니다. KeepLoRA의 사전학습 보호는 `--weight-energy`로 따로 설정합니다.
+
 ## Troubleshooting
 
 We will collect common issues and their solutions here. If you encounter an issue, please check here first. If you can't find a solution, please file an issue on the repo (see [here](CONTRIBUTING.md) for guidelines).

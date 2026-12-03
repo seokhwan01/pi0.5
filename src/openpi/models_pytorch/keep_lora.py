@@ -105,14 +105,13 @@ class KeepLoRA(Pi05InfLoRA):
             yield
 
     def update_protection(self, threshold):
+        thresholds = self._layer_thresholds(threshold)
         if self.protection_update == "covariance":
             for name, _, covariance in self._covariances():
                 for kind in ("k_proj", "v_proj"):
-                    self.gpm[f"{name}.{kind}"].update(covariance, threshold)
+                    self.gpm[f"{name}.{kind}"].update(covariance, thresholds[name])
             return
 
-        if not 0 < threshold < 1:
-            raise ValueError("KeepLoRA threshold must be strictly between 0 and 1")
         self._validate_statistics()
         for name in self.names:
             features = self._sums.pop(name).double().div_(self._counts.pop(name))
@@ -120,7 +119,7 @@ class KeepLoRA(Pi05InfLoRA):
             if not torch.isfinite(total_energy):
                 raise ValueError(f"Non-finite KeepLoRA activation statistics at {name}")
             for kind in ("k_proj", "v_proj"):
-                _update_mtil_subspace(self.gpm[f"{name}.{kind}"], features, total_energy, threshold)
+                _update_mtil_subspace(self.gpm[f"{name}.{kind}"], features, total_energy, thresholds[name])
 
 
 def _update_mtil_subspace(memory, features, total_energy, threshold):

@@ -153,6 +153,31 @@ def test_keeplora_protection_updates_from_the_selected_feature_statistic(protect
         torch.testing.assert_close(memory.basis @ memory.basis.T, expected @ expected.T)
 
 
+@pytest.mark.parametrize("protection_update", ["inflora", "mtil", "covariance"])
+def test_action_expert_threshold_only_changes_its_protection(protection_update):
+    model = tiny_model()
+    if protection_update == "inflora":
+        adapter = Pi05InfLoRA(model, rank=2, freeze_vision=True)
+        initial_rank = 0
+    else:
+        adapter = KeepLoRA(model, rank=2, protection_update=protection_update, freeze_vision=True)
+        initial_rank = 1
+        for memory in adapter.gpm.values():
+            memory.basis = torch.eye(8, dtype=torch.float64)[:, 3:4]
+
+    features = torch.eye(8)[:3] * torch.tensor([[3.0], [1.0], [1.0]])
+    collect_toy_features(model, adapter, features.unsqueeze(0))
+    thresholds = {"Gemma": 0.8, "Action Expert": 0.9999}
+    if protection_update == "inflora":
+        adapter.update_gpm(None, thresholds)
+    else:
+        adapter.update_protection(thresholds)
+
+    protected_ranks = {"Gemma": initial_rank + 1, "Action Expert": initial_rank + 3}
+    for name, memory in adapter.gpm.items():
+        assert 8 - memory.allowed_basis(8).shape[1] == protected_ranks[transformer_stack(name)]
+
+
 def test_pi05_inflora_shares_kv_basis_freezes_a_and_restores_gpm():
     torch.manual_seed(19)
     model = tiny_model()

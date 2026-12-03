@@ -18,6 +18,12 @@ LORA_RANK_OPTIONS = {
 }
 DEFAULT_LORA_RANKS = {"SigLIP": 10, "Gemma": 16, "Action Expert": 32}
 
+PROTECTION_THRESHOLD_OPTIONS = {
+    "siglip_threshold": "SigLIP",
+    "gemma_threshold": "Gemma",
+    "action_expert_threshold": "Action Expert",
+}
+
 
 def add_lora_rank_arguments(parser):
     parser.add_argument("--rank", type=int, help="Use a common rank instead of the module defaults (10, 16, 32)")
@@ -62,6 +68,45 @@ def resolve_lora_ranks(args, previous_signature, *, vision_only=False, freeze_vi
         # Store the resolved rank even if it came from a default that may change later.
         overrides = {option: ranks[module] for option, module in LORA_RANK_OPTIONS.items() if module in ranks}
     return ranks, overrides
+
+
+def add_protection_threshold_arguments(parser):
+    parser.add_argument("--threshold-start", type=float, default=0.95)
+    parser.add_argument("--threshold-end", type=float, default=1.0)
+    for option, module in PROTECTION_THRESHOLD_OPTIONS.items():
+        parser.add_argument(
+            f"--{option.replace('_', '-')}",
+            type=float,
+            help=f"Use a fixed prior-task protection threshold for {module} instead of the common schedule.",
+        )
+
+
+def resolve_protection_threshold_overrides(args, previous_signature, module_ranks):
+    if not 0 < args.threshold_start <= args.threshold_end <= 1 or args.threshold_start == 1:
+        raise ValueError("Require 0 < threshold-start < 1 and threshold-start <= threshold-end <= 1")
+    saved = previous_signature or {}
+    overrides = {}
+    for option, module in PROTECTION_THRESHOLD_OPTIONS.items():
+        requested = getattr(args, option)
+        value = saved.get(option) if requested is None else requested
+        if value is None:
+            continue
+        if module not in module_ranks:
+            raise ValueError(f"Cannot set a protection threshold for {module} when its LoRA is disabled")
+        if not 0 < value < 1:
+            raise ValueError(f"Protection threshold for {module} must be strictly between 0 and 1")
+        overrides[option] = value
+    return overrides
+
+
+def task_protection_thresholds(args, overrides, module_ranks, position):
+    common = args.threshold_start + (args.threshold_end - args.threshold_start) * position / 10
+    thresholds = {
+        module: overrides.get(option, common)
+        for option, module in PROTECTION_THRESHOLD_OPTIONS.items()
+        if module in module_ranks
+    }
+    return common, thresholds
 
 
 def canonical_instruction(value):
