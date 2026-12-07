@@ -23,6 +23,7 @@ def create_trained_policy(
     default_prompt: str | None = None,
     norm_stats: dict[str, transforms.NormStats] | None = None,
     norm_task_id: int | None = None,
+    stage_norm_task_id: int | None = None,
     pytorch_device: str | None = None,
 ) -> _policy.Policy:
     """Create a policy from a trained checkpoint.
@@ -38,6 +39,7 @@ def create_trained_policy(
         norm_stats: The norm stats to use for the policy. If not provided, the norm stats will be loaded
             from the checkpoint directory.
         norm_task_id: LIBERO suite task ID for checkpoints with task-specific normalization.
+        stage_norm_task_id: Use this training-stage task's stats for all requests, even on other tasks.
         pytorch_device: Device to use for PyTorch models (e.g., "cpu", "cuda", "cuda:0").
                       If None and is_pytorch=True, will use "cuda" if available, otherwise "cpu".
 
@@ -48,7 +50,10 @@ def create_trained_policy(
     repack_transforms = repack_transforms or transforms.Group()
     checkpoint_dir = download.maybe_download(str(checkpoint_dir))
     data_config = train_config.data.create(train_config.assets_dirs, train_config.model)
-    if norm_stats is not None and norm_task_id is not None:
+    if norm_task_id is not None and stage_norm_task_id is not None:
+        raise ValueError("Choose either --policy.norm-task-id or --policy.stage-norm-task-id")
+    selected_norm_id = stage_norm_task_id if stage_norm_task_id is not None else norm_task_id
+    if norm_stats is not None and selected_norm_id is not None:
         raise ValueError("Use either explicit normalization stats or a checkpoint normalization task ID")
     if norm_stats is None:
         # Use the checkpoint's training statistics for both input normalization and action output scaling.
@@ -56,14 +61,17 @@ def create_trained_policy(
         if asset_id is None:
             raise ValueError("Asset id is required to load norm stats.")
         assets_dir = checkpoint_dir / "assets"
-        if norm_task_id is not None:
-            if not 0 <= norm_task_id <= 9:
+        if selected_norm_id is not None:
+            if not 0 <= selected_norm_id <= 9:
                 raise ValueError("LIBERO normalization task ID must be between 0 and 9")
-            asset_id = _normalize.task_asset_id(asset_id, norm_task_id)
+            asset_id = _normalize.task_asset_id(asset_id, selected_norm_id)
         else:
             asset_dir = assets_dir / asset_id
             if not (asset_dir / "norm_stats.json").is_file() and any(asset_dir.glob("task_*/norm_stats.json")):
-                raise ValueError("This checkpoint uses per-task normalization. Set --policy.norm-task-id to the evaluation task ID.")
+                raise ValueError(
+                    "This checkpoint uses per-task normalization. Set --policy.norm-task-id to the evaluation task ID "
+                    "or --policy.stage-norm-task-id to use one training-stage task's stats for all requests."
+                )
         norm_stats = _checkpoints.load_norm_stats(assets_dir, asset_id)
 
     # Check if this is a PyTorch model by looking for model.safetensors
@@ -87,10 +95,13 @@ def create_trained_policy(
             pytorch_device = "cpu"
 
     metadata = train_config.policy_metadata
-    use_quantiles = data_config.use_quantile_norm
     if norm_task_id is not None:
         metadata = {**(metadata or {}), "norm_task_id": norm_task_id}
-        use_quantiles = False
+    elif stage_norm_task_id is not None:
+        metadata = {**(metadata or {}), "stage_norm_task_id": stage_norm_task_id}
+    use_quantiles = data_config.use_quantile_norm
+    if selected_norm_id is not None:
+        use_quantiles = _normalize.has_quantiles(norm_stats)
 
     return _policy.Policy(
         model,

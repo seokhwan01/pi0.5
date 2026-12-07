@@ -12,7 +12,10 @@ import numpy as np
 from openpi.shared import normalize
 
 LIBERO_CL_SUITES = ("libero_10", "libero_goal")
+FIRST_TASK_NORM = "first_task_only_fixed"
+PER_TASK_QUANTILE = "per_task_quantile"
 PER_TASK_ZSCORE = "per_task_zscore"
+PER_TASK_NORMALIZATION_MODES = (PER_TASK_QUANTILE, PER_TASK_ZSCORE)
 
 LORA_RANK_OPTIONS = {
     "siglip_rank": "SigLIP",
@@ -152,10 +155,10 @@ def load_plan(path):
     ids = [t["suite_task_id"] for t in plan["tasks"]]
     if sorted(ids) != list(range(10)):
         raise ValueError("Plan must contain each of the ten suite tasks exactly once")
-    mode = plan.get("normalization", "first_task_only_fixed")
-    if mode not in {"first_task_only_fixed", PER_TASK_ZSCORE}:
+    mode = plan.get("normalization", FIRST_TASK_NORM)
+    if mode not in (FIRST_TASK_NORM, *PER_TASK_NORMALIZATION_MODES):
         raise ValueError(f"Unsupported LIBERO normalization mode: {mode}. Regenerate the plan with prepare_libero10.py.")
-    per_task_norm = mode == PER_TASK_ZSCORE
+    per_task_norm = mode in PER_TASK_NORMALIZATION_MODES
     if per_task_norm and len({task["dataset_task_id"] for task in plan["tasks"]}) != len(ids):
         raise ValueError("Per-task normalization requires distinct dataset task IDs")
     for task in plan["tasks"]:

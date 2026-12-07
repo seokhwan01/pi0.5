@@ -12,6 +12,7 @@ import numpy as np
 import torch
 
 import openpi.models.model as _model
+from openpi.shared import normalize
 import openpi.training.config as _config
 from openpi.training.droid_rlds_dataset import DroidRldsDataset
 from openpi.training.libero_er import ReplayBatchSampler
@@ -265,7 +266,7 @@ class _NormalizeLeRobotTasks:
     def __init__(self, inputs: Sequence[_transforms.DataTransformFn], data_config: _config.DataConfig):
         self._transform = _transforms.compose(inputs)
         self._normalizers = {
-            task_index: _transforms.Normalize(task.stats)
+            task_index: _transforms.Normalize(task.stats, use_quantiles=normalize.has_quantiles(task.stats))
             for task_index, task in data_config.task_norm_stats.items()
         }
 

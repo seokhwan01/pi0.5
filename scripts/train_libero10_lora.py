@@ -15,7 +15,8 @@ from filelock import FileLock
 import numpy as np
 
 from openpi.shared import normalize
-from openpi.training.libero_cl import PER_TASK_ZSCORE
+from openpi.training.libero_cl import PER_TASK_NORMALIZATION_MODES
+from openpi.training.libero_cl import PER_TASK_QUANTILE
 from openpi.training.libero_cl import load_plan
 from openpi.training.libero_er import REPLAY_SAMPLES_PER_TASK
 from openpi.training.libero_er import load_replay_prefix
@@ -117,13 +118,17 @@ def make_stage_config(args, plan, run_dir, stage):
     template = config.get_config(CONFIG_NAME)
     tasks = plan["tasks"]
     indices = args.plan.parent / tasks[stage]["indices"]
-    per_task_norm = plan.get("normalization") == PER_TASK_ZSCORE
+    norm_mode = plan.get("normalization")
+    per_task_norm = norm_mode in PER_TASK_NORMALIZATION_MODES
     task_norm_stats = {}
     if per_task_norm:
         for task in tasks[: stage + 1]:
             task_id = task["suite_task_id"]
             norm_dir = args.plan.parent / normalize.task_asset_id("normalization", task_id)
-            task_norm_stats[task["dataset_task_id"]] = config.TaskNormStats(task_id, normalize.load(norm_dir))
+            stats = normalize.load(norm_dir)
+            if normalize.has_quantiles(stats) != (norm_mode == PER_TASK_QUANTILE):
+                raise ValueError(f"Normalization stats for task {task_id} do not match plan mode {norm_mode}")
+            task_norm_stats[task["dataset_task_id"]] = config.TaskNormStats(task_id, stats)
     data = dataclasses.replace(
         template.data,
         repo_id=plan["repo_id"],
@@ -225,7 +230,8 @@ def train_stage(args, plan, run_dir):
 
 
 def run_sequence(args, plan, plan_hash, run_dir):
-    per_task_norm = plan.get("normalization") == PER_TASK_ZSCORE
+    norm_mode = plan.get("normalization")
+    per_task_norm = norm_mode in PER_TASK_NORMALIZATION_MODES
     signature = {
         "config": CONFIG_NAME,
         "plan_hash": plan_hash,
@@ -236,7 +242,7 @@ def run_sequence(args, plan, plan_hash, run_dir):
         "seed": args.seed,
     }
     if per_task_norm:
-        signature["normalization"] = PER_TASK_ZSCORE
+        signature["normalization"] = norm_mode
     run_dir.parent.mkdir(parents=True, exist_ok=True)
     with FileLock(run_dir.parent / f".{run_dir.name}.lock", timeout=0):
         run_file = run_dir / "run.json"
@@ -279,7 +285,7 @@ def run_sequence(args, plan, plan_hash, run_dir):
                 metadata["replay_samples"] = sum(counts[:stage])
             norm_task_ids = order[: stage + 1] if per_task_norm else None
             if per_task_norm:
-                metadata["normalization"] = PER_TASK_ZSCORE
+                metadata["normalization"] = norm_mode
             if marker.exists() and (
                 json.loads(marker.read_text()) != metadata or not checkpoint_is_complete(checkpoint, norm_task_ids)
             ):

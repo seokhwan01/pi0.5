@@ -30,6 +30,8 @@ class Checkpoint:
     dir: str
     # LIBERO suite task ID to evaluate when the checkpoint has task-specific normalization.
     norm_task_id: int | None = None
+    # LIBERO suite task ID of the training stage whose stats should be used for all requests.
+    stage_norm_task_id: int | None = None
 
 
 @dataclasses.dataclass
@@ -96,6 +98,7 @@ def create_policy(args: Args) -> _policy.Policy:
                 args.policy.dir,
                 default_prompt=args.default_prompt,
                 norm_task_id=args.policy.norm_task_id,
+                stage_norm_task_id=args.policy.stage_norm_task_id,
             )
         case Default():
             return create_default_policy(args.env, default_prompt=args.default_prompt)

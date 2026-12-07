@@ -135,6 +135,15 @@ def task_asset_id(asset_id: str, task_id: int) -> str:
     return f"{asset_id}/task_{task_id:02d}"
 
 
+def has_quantiles(norm_stats: dict[str, NormStats]) -> bool:
+    """Distinguish quantile assets from mean/std-only assets."""
+    if not any(stats.q01 is not None or stats.q99 is not None for stats in norm_stats.values()):
+        return False
+    if not all(stats.q01 is not None and stats.q99 is not None for stats in norm_stats.values()):
+        raise ValueError("Quantile normalization requires q01 and q99 for every field")
+    return True
+
+
 def save(directory: pathlib.Path | str, norm_stats: dict[str, NormStats]) -> None:
     """Save the normalization stats to a directory."""
     path = pathlib.Path(directory) / "norm_stats.json"

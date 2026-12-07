@@ -407,21 +407,24 @@ CUDA_VISIBLE_DEVICES=6,7 XLA_PYTHON_CLIENT_MEM_FRACTION=0.95 \
 
 태스크마다 1,000개로 고정하려면 `--replay-samples-per-task 1000 --exp-name seq_lora_er1000_5tasks`를 사용합니다. 태스크 04를 학습할 때는 이전 네 태스크의 샘플 총 4,000개가 리플레이 후보입니다.
 
-#### 논문 방식의 태스크별 z-score 정규화로 새 ER 실험 실행
+#### π0.5의 태스크별 분위수 정규화로 새 ER 실험 실행
 
-`--per-task-norm`으로 계획을 만들면 각 태스크 시연에서 계산한 상태·행동의 평균과 표준편차를 저장합니다. 학습 배치 안에서 현재 샘플과 리플레이 샘플 각각에 그 샘플의 원래 태스크 평균과 표준편차로 z-score 정규화를 적용합니다.
+`--per-task-norm`으로 계획을 만들면 상태와 행동의 1%·99% 분위수(`q01`, `q99`)를 태스크별로 저장합니다. 학습 배치 안에서 현재 샘플과 리플레이 샘플 각각에 그 샘플의 원래 태스크 통계를 적용합니다. 논문의 π0 정규화와 별도로 비교하려면 `--per-task-zscore`로 평균·표준편차를 사용하는 계획을 만들 수 있습니다.
 
 ```bash
 uv run --no-sync python scripts/prepare_libero10.py \
-  --data-root data/openpi_libero --output data/libero10_paper_order_zscore_plan \
+  --data-root data/openpi_libero --output data/libero10_paper_order_quantile_plan \
   --task-order 5 8 7 0 1 3 4 6 9 2 --per-task-norm
 
 CUDA_VISIBLE_DEVICES=6,7 uv run --no-sync scripts/train_libero10_lora.py \
-  --plan data/libero10_paper_order_zscore_plan/plan.json --exp-name seq_lora_er1000_paper_zscore \
+  --plan data/libero10_paper_order_quantile_plan/plan.json --exp-name seq_lora_er1000_paper_quantile_seed42 \
   --replay-samples-per-task 1000 --stop-after-tasks 5 --steps-per-task 10000 --batch-size 2 --fsdp-devices 1
 ```
 
-이 모드의 체크포인트는 지금까지 학습한 각 태스크 통계를 포함합니다. 서버에 `--policy.norm-task-id <LIBERO ID>`를 지정하고, 평가 클라이언트의 `--args.task-ids`에도 같은 ID 하나를 전달합니다. 예를 들어 위 실험의 `task_04/9999`로 책 넣기를 평가하려면 양쪽에 ID `5`를 지정합니다. 다른 태스크는 같은 모델 경로와 해당 태스크 ID로 서버와 클라이언트를 실행하고, 태스크마다 결과 JSON 경로를 다르게 지정합니다. 이전 공통 정규화 실험은 기존 계획으로 재개하고 평소와 같이 서빙합니다.
+이 모드의 체크포인트는 지금까지 학습한 각 태스크 통계를 포함합니다. 평가 방식은 서버를 시작할 때 선택합니다.
+
+- **체크포인트 단계 통계로 평가:** 서버에 `--policy.stage-norm-task-id <마지막으로 학습한 LIBERO ID>`를 지정합니다. 논문 순서의 `task_04/9999`는 마지막 학습 태스크가 ID `1`이므로 서버를 `--policy.stage-norm-task-id 1`로 한 번 띄우고, 클라이언트에서 `--args.task-ids 5 8 7 0 1`을 평가합니다. 추론 요청에는 평가 태스크 ID를 넣지 않으며, 전체 평가에 ID `1` 통계를 적용합니다. 결과 JSON에 선택한 `stage_norm_task_id`가 기록됩니다.
+- **평가 태스크별 통계로 평가:** 서버에 `--policy.norm-task-id <평가할 LIBERO ID>`를 지정하고, 클라이언트의 `--args.task-ids`에도 그 ID 하나를 지정합니다. 예를 들어 `task_04/9999`로 책 넣기를 평가하려면 양쪽에 ID `5`를 지정합니다. 태스크마다 서버를 다시 띄우고 결과 JSON 경로를 따로 지정합니다.
 
 네 실험 모두 W&B 기록이 기본으로 켜져 있습니다. 서버에서 W&B에 로그인하고 `WANDB_PROJECT`와 `WANDB_ENTITY`로 프로젝트와 계정을 지정할 수 있습니다. 태스크별 W&B 런 ID는 `wandb_id.txt`에 저장합니다. 업로드를 끄려면 학습 명령에 `--no-wandb-enabled`를 붙입니다. 두 JAX 실험은 각 단계의 `metrics.jsonl`에도 학습 지표를 기록합니다.
 

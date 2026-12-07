@@ -132,7 +132,8 @@ def _eval_libero(args: Args, preview) -> None:
         raise ValueError(f"Unknown task suite: {args.task_suite_name}")
 
     client = _websocket_client_policy.WebsocketClientPolicy(args.host, args.port)
-    norm_task_id = client.get_server_metadata().get("norm_task_id")
+    server_metadata = client.get_server_metadata()
+    norm_task_id = server_metadata.get("norm_task_id")
     if norm_task_id is not None and task_ids != [norm_task_id]:
         raise ValueError(
             f"The server is using task {norm_task_id} normalization. Evaluate only with --args.task-ids {norm_task_id}."
@@ -283,6 +284,8 @@ def _eval_libero(args: Args, preview) -> None:
             },
             "tasks": task_results,
         }
+        if (stage_norm_task_id := server_metadata.get("stage_norm_task_id")) is not None:
+            result["stage_norm_task_id"] = stage_norm_task_id
         tmp_path = path.with_name(path.name + ".tmp")
         tmp_path.write_text(json.dumps(result, indent=2) + "\n")
         tmp_path.replace(path)
