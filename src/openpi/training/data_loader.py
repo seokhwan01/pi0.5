@@ -261,8 +261,27 @@ def create_rlds_dataset(
     )
 
 
+class _NormalizeLeRobotTasks:
+    def __init__(self, inputs: Sequence[_transforms.DataTransformFn], data_config: _config.DataConfig):
+        self._transform = _transforms.compose(inputs)
+        self._normalizers = {
+            task_index: _transforms.Normalize(task.stats)
+            for task_index, task in data_config.task_norm_stats.items()
+        }
+
+    def __call__(self, sample: _transforms.DataDict) -> _transforms.DataDict:
+        # Repacking removes task_index, so choose the normalization from the raw LeRobot sample.
+        task_index = int(sample["task_index"])
+        if task_index not in self._normalizers:
+            raise ValueError(f"Normalization stats missing for LeRobot task_index={task_index}")
+        return self._normalizers[task_index](self._transform(sample))
+
+
 def transform_dataset(dataset: Dataset, data_config: _config.DataConfig, *, skip_norm_stats: bool = False) -> Dataset:
     """Transform the dataset by applying the data transforms."""
+    inputs = [*data_config.repack_transforms.inputs, *data_config.data_transforms.inputs]
+    if data_config.task_norm_stats and not skip_norm_stats:
+        return TransformedDataset(dataset, [_NormalizeLeRobotTasks(inputs, data_config), *data_config.model_transforms.inputs])
     norm_stats = {}
     if data_config.repo_id != "fake" and not skip_norm_stats:
         if data_config.norm_stats is None:
@@ -275,8 +294,7 @@ def transform_dataset(dataset: Dataset, data_config: _config.DataConfig, *, skip
     return TransformedDataset(
         dataset,
         [
-            *data_config.repack_transforms.inputs,
-            *data_config.data_transforms.inputs,
+            *inputs,
             _transforms.Normalize(norm_stats, use_quantiles=data_config.use_quantile_norm),
             *data_config.model_transforms.inputs,
         ],

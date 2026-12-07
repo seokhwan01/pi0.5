@@ -7,6 +7,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from openpi.shared import normalize
+from openpi.training.libero_cl import PER_TASK_ZSCORE
 from openpi.training.libero_cl import StepBatchSampler
 from openpi.training.libero_cl import add_lora_rank_arguments
 from openpi.training.libero_cl import add_protection_threshold_arguments
@@ -93,7 +94,8 @@ def test_protection_threshold_override_preserves_the_schedule_and_resume_setting
         resolve_protection_threshold_overrides(parser.parse_args(["--gemma-threshold", "1"]), None, ranks)
 
 
-def test_goal_plan_normalizes_both_gripper_commands_when_first_task_has_only_one(tmp_path, monkeypatch):
+@pytest.mark.parametrize("per_task_norm", [False, True])
+def test_goal_plan_saves_fixed_quantiles_or_per_task_zscore(tmp_path, monkeypatch, per_task_norm):
     names = [f"do task {i}" for i in range(10)]
     monkeypatch.setattr(prepare_libero10, "suite_task_names", lambda _root, _suite: names)
     dataset = tmp_path / "dataset"
@@ -109,10 +111,30 @@ def test_goal_plan_normalizes_both_gripper_commands_when_first_task_has_only_one
     pq.write_table(table, dataset / "data/episodes.parquet")
 
     output = tmp_path / "plan"
-    prepare_libero10.prepare(dataset, output, "physical-intelligence/libero", list(range(10)), suite="libero_goal")
+    order = [5, 0, 1, 2, 3, 4, 6, 7, 8, 9] if per_task_norm else list(range(10))
+    prepare_libero10.prepare(
+        dataset, output, "physical-intelligence/libero", order, suite="libero_goal", per_task_norm=per_task_norm
+    )
     plan, _ = load_plan(output / "plan.json")
     assert plan["suite"] == "libero_goal"
-    stats = normalize.load(output)
-    np.testing.assert_allclose(stats["actions"].q99[:6], 0.495)
-    normalized = Normalize(stats, use_quantiles=True)({"actions": np.asarray([actions[0], actions[-1]])})
-    np.testing.assert_allclose(normalized["actions"][:, -1], [-1.0, 1.0], atol=1e-6)
+    norm_dir = output / "normalization/task_00" if per_task_norm else output
+    stats = normalize.load(norm_dir)
+    if per_task_norm:
+        assert not (output / "norm_stats.json").exists()
+        assert plan["normalization"] == PER_TASK_ZSCORE
+        assert [task["suite_task_id"] for task in plan["tasks"]] == order
+        other_stats = normalize.load(output / "normalization/task_05")
+        np.testing.assert_allclose(stats["actions"].mean[:6], 0.25)
+        np.testing.assert_allclose(stats["actions"].std[:6], 0.25)
+        np.testing.assert_allclose(other_stats["actions"].mean[:6], 1.0)
+        assert stats["actions"].q01 is None
+        assert stats["actions"].q99 is None
+        task_data = Normalize(stats)({"actions": np.asarray(actions[:2])})["actions"]
+        np.testing.assert_array_equal(task_data[:, -1], [0.0, 0.0])
+        (norm_dir / "norm_stats.json").write_text("{}")
+        with pytest.raises(ValueError, match="Normalization changed"):
+            load_plan(output / "plan.json")
+    else:
+        np.testing.assert_allclose(stats["actions"].q99[:6], 0.495)
+        normalized = Normalize(stats, use_quantiles=True)({"actions": np.asarray([actions[0], actions[-1]])})
+        np.testing.assert_allclose(normalized["actions"][:, -1], [-1.0, 1.0], atol=1e-6)

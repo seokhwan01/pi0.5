@@ -14,6 +14,8 @@ import sys
 from filelock import FileLock
 import numpy as np
 
+from openpi.shared import normalize
+from openpi.training.libero_cl import PER_TASK_ZSCORE
 from openpi.training.libero_cl import load_plan
 from openpi.training.libero_er import REPLAY_SAMPLES_PER_TASK
 from openpi.training.libero_er import load_replay_prefix
@@ -99,11 +101,12 @@ def final_checkpoint(run_dir, stage, steps):
     return stage_dir(run_dir, stage) / str(steps - 1)
 
 
-def checkpoint_is_complete(path):
+def checkpoint_is_complete(path, task_ids=None):
+    norm_assets = [ASSET_ID] if task_ids is None else [normalize.task_asset_id(ASSET_ID, task_id) for task_id in task_ids]
     return (
         (path / "params").is_dir()
         and (path / "train_state").is_dir()
-        and (path / "assets" / ASSET_ID / "norm_stats.json").is_file()
+        and all((path / "assets" / asset_id / "norm_stats.json").is_file() for asset_id in norm_assets)
     )
 
 
@@ -112,7 +115,15 @@ def make_stage_config(args, plan, run_dir, stage):
     from openpi.training import weight_loaders
 
     template = config.get_config(CONFIG_NAME)
-    indices = args.plan.parent / plan["tasks"][stage]["indices"]
+    tasks = plan["tasks"]
+    indices = args.plan.parent / tasks[stage]["indices"]
+    per_task_norm = plan.get("normalization") == PER_TASK_ZSCORE
+    task_norm_stats = {}
+    if per_task_norm:
+        for task in tasks[: stage + 1]:
+            task_id = task["suite_task_id"]
+            norm_dir = args.plan.parent / normalize.task_asset_id("normalization", task_id)
+            task_norm_stats[task["dataset_task_id"]] = config.TaskNormStats(task_id, normalize.load(norm_dir))
     data = dataclasses.replace(
         template.data,
         repo_id=plan["repo_id"],
@@ -121,12 +132,14 @@ def make_stage_config(args, plan, run_dir, stage):
             template.data.base_config,
             lerobot_root=plan["data_root"],
             sample_indices_path=str(indices),
+            task_norm_stats=task_norm_stats,
         ),
     )
     source = args.base_params
     if stage:
         previous = final_checkpoint(run_dir, stage - 1, args.steps_per_task)
-        if not checkpoint_is_complete(previous):
+        previous_task_ids = [task["suite_task_id"] for task in tasks[:stage]] if per_task_norm else None
+        if not checkpoint_is_complete(previous, previous_task_ids):
             raise FileNotFoundError(f"Previous task checkpoint is incomplete: {previous}")
         source = str(previous / "params")
     return dataclasses.replace(
@@ -212,6 +225,7 @@ def train_stage(args, plan, run_dir):
 
 
 def run_sequence(args, plan, plan_hash, run_dir):
+    per_task_norm = plan.get("normalization") == PER_TASK_ZSCORE
     signature = {
         "config": CONFIG_NAME,
         "plan_hash": plan_hash,
@@ -221,6 +235,8 @@ def run_sequence(args, plan, plan_hash, run_dir):
         "fsdp_devices": args.fsdp_devices,
         "seed": args.seed,
     }
+    if per_task_norm:
+        signature["normalization"] = PER_TASK_ZSCORE
     run_dir.parent.mkdir(parents=True, exist_ok=True)
     with FileLock(run_dir.parent / f".{run_dir.name}.lock", timeout=0):
         run_file = run_dir / "run.json"
@@ -241,9 +257,10 @@ def run_sequence(args, plan, plan_hash, run_dir):
             write_json(run_file, signature)
         counts = replay_counts(replay_settings, len(plan["tasks"]))
 
-        norm_dir = run_dir / "normalization" / ASSET_ID
-        norm_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(args.plan.parent / "norm_stats.json", norm_dir / "norm_stats.json")
+        if not per_task_norm:
+            norm_dir = run_dir / "normalization" / ASSET_ID
+            norm_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(args.plan.parent / "norm_stats.json", norm_dir / "norm_stats.json")
 
         order = [task["suite_task_id"] for task in plan["tasks"]]
         for stage in range(args.stop_after_tasks):
@@ -260,17 +277,20 @@ def run_sequence(args, plan, plan_hash, run_dir):
             }
             if counts:
                 metadata["replay_samples"] = sum(counts[:stage])
+            norm_task_ids = order[: stage + 1] if per_task_norm else None
+            if per_task_norm:
+                metadata["normalization"] = PER_TASK_ZSCORE
             if marker.exists() and (
-                json.loads(marker.read_text()) != metadata or not checkpoint_is_complete(checkpoint)
+                json.loads(marker.read_text()) != metadata or not checkpoint_is_complete(checkpoint, norm_task_ids)
             ):
                 raise ValueError(f"Completed stage metadata or checkpoint is inconsistent: {marker}")
-            if not checkpoint_is_complete(checkpoint):
+            if not checkpoint_is_complete(checkpoint, norm_task_ids):
                 # A fresh JAX process releases the previous task's GPU and host memory.
                 subprocess.run(
                     [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:], "--stage", str(stage)],
                     check=True,
                 )
-                if not checkpoint_is_complete(checkpoint):
+                if not checkpoint_is_complete(checkpoint, norm_task_ids):
                     raise FileNotFoundError(f"Final task checkpoint is incomplete: {checkpoint}")
             write_json(marker, metadata)
             logging.info("Stage %d complete. Serve %s with config %s", stage, checkpoint, CONFIG_NAME)

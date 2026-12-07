@@ -132,6 +132,11 @@ def _eval_libero(args: Args, preview) -> None:
         raise ValueError(f"Unknown task suite: {args.task_suite_name}")
 
     client = _websocket_client_policy.WebsocketClientPolicy(args.host, args.port)
+    norm_task_id = client.get_server_metadata().get("norm_task_id")
+    if norm_task_id is not None and task_ids != [norm_task_id]:
+        raise ValueError(
+            f"The server is using task {norm_task_id} normalization. Evaluate only with --args.task-ids {norm_task_id}."
+        )
 
     # Start evaluation
     total_episodes, total_successes = 0, 0

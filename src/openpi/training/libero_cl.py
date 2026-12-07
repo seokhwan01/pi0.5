@@ -1,4 +1,4 @@
-"""Task isolation and fixed normalization for LIBERO continual learning."""
+"""Task isolation and normalization for LIBERO continual learning."""
 
 import argparse
 import ast
@@ -9,7 +9,10 @@ import re
 
 import numpy as np
 
+from openpi.shared import normalize
+
 LIBERO_CL_SUITES = ("libero_10", "libero_goal")
+PER_TASK_ZSCORE = "per_task_zscore"
 
 LORA_RANK_OPTIONS = {
     "siglip_rank": "SigLIP",
@@ -149,6 +152,12 @@ def load_plan(path):
     ids = [t["suite_task_id"] for t in plan["tasks"]]
     if sorted(ids) != list(range(10)):
         raise ValueError("Plan must contain each of the ten suite tasks exactly once")
+    mode = plan.get("normalization", "first_task_only_fixed")
+    if mode not in {"first_task_only_fixed", PER_TASK_ZSCORE}:
+        raise ValueError(f"Unsupported LIBERO normalization mode: {mode}. Regenerate the plan with prepare_libero10.py.")
+    per_task_norm = mode == PER_TASK_ZSCORE
+    if per_task_norm and len({task["dataset_task_id"] for task in plan["tasks"]}) != len(ids):
+        raise ValueError("Per-task normalization requires distinct dataset task IDs")
     for task in plan["tasks"]:
         indices = np.load(path.parent / task["indices"], allow_pickle=False)
         if indices.ndim != 1 or len(indices) == 0 or np.any(indices < 0):
@@ -156,9 +165,15 @@ def load_plan(path):
         digest = hashlib.sha256((path.parent / task["indices"]).read_bytes()).hexdigest()
         if digest != task["indices_sha256"]:
             raise ValueError("Task indices changed after the plan was created")
-    norm_digest = hashlib.sha256((path.parent / "norm_stats.json").read_bytes()).hexdigest()
-    if norm_digest != plan["norm_stats_sha256"]:
-        raise ValueError("Normalization changed after the plan was created")
+        if per_task_norm:
+            asset_id = normalize.task_asset_id("normalization", task["suite_task_id"])
+            norm_path = path.parent / asset_id / "norm_stats.json"
+            if hashlib.sha256(norm_path.read_bytes()).hexdigest() != task["norm_stats_sha256"]:
+                raise ValueError(f"Normalization changed after the plan was created: {norm_path}")
+    if not per_task_norm:
+        norm_digest = hashlib.sha256((path.parent / "norm_stats.json").read_bytes()).hexdigest()
+        if norm_digest != plan["norm_stats_sha256"]:
+            raise ValueError("Normalization changed after the plan was created")
     return plan, hashlib.sha256(raw.encode()).hexdigest()
 
 

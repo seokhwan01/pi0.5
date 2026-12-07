@@ -8,6 +8,7 @@ import jax.numpy as jnp
 import openpi.models.model as _model
 import openpi.policies.policy as _policy
 import openpi.shared.download as download
+import openpi.shared.normalize as _normalize
 from openpi.training import checkpoints as _checkpoints
 from openpi.training import config as _config
 import openpi.transforms as transforms
@@ -21,6 +22,7 @@ def create_trained_policy(
     sample_kwargs: dict[str, Any] | None = None,
     default_prompt: str | None = None,
     norm_stats: dict[str, transforms.NormStats] | None = None,
+    norm_task_id: int | None = None,
     pytorch_device: str | None = None,
 ) -> _policy.Policy:
     """Create a policy from a trained checkpoint.
@@ -35,6 +37,7 @@ def create_trained_policy(
             data if it doesn't already exist.
         norm_stats: The norm stats to use for the policy. If not provided, the norm stats will be loaded
             from the checkpoint directory.
+        norm_task_id: LIBERO suite task ID for checkpoints with task-specific normalization.
         pytorch_device: Device to use for PyTorch models (e.g., "cpu", "cuda", "cuda:0").
                       If None and is_pytorch=True, will use "cuda" if available, otherwise "cpu".
 
@@ -44,6 +47,24 @@ def create_trained_policy(
     """
     repack_transforms = repack_transforms or transforms.Group()
     checkpoint_dir = download.maybe_download(str(checkpoint_dir))
+    data_config = train_config.data.create(train_config.assets_dirs, train_config.model)
+    if norm_stats is not None and norm_task_id is not None:
+        raise ValueError("Use either explicit normalization stats or a checkpoint normalization task ID")
+    if norm_stats is None:
+        # Use the checkpoint's training statistics for both input normalization and action output scaling.
+        asset_id = data_config.asset_id
+        if asset_id is None:
+            raise ValueError("Asset id is required to load norm stats.")
+        assets_dir = checkpoint_dir / "assets"
+        if norm_task_id is not None:
+            if not 0 <= norm_task_id <= 9:
+                raise ValueError("LIBERO normalization task ID must be between 0 and 9")
+            asset_id = _normalize.task_asset_id(asset_id, norm_task_id)
+        else:
+            asset_dir = assets_dir / asset_id
+            if not (asset_dir / "norm_stats.json").is_file() and any(asset_dir.glob("task_*/norm_stats.json")):
+                raise ValueError("This checkpoint uses per-task normalization. Set --policy.norm-task-id to the evaluation task ID.")
+        norm_stats = _checkpoints.load_norm_stats(assets_dir, asset_id)
 
     # Check if this is a PyTorch model by looking for model.safetensors
     weight_path = os.path.join(checkpoint_dir, "model.safetensors")
@@ -55,13 +76,6 @@ def create_trained_policy(
         model.paligemma_with_expert.to_bfloat16_for_selected_params("bfloat16")
     else:
         model = train_config.model.load(_model.restore_params(checkpoint_dir / "params", dtype=jnp.bfloat16))
-    data_config = train_config.data.create(train_config.assets_dirs, train_config.model)
-    if norm_stats is None:
-        # We are loading the norm stats from the checkpoint instead of the config assets dir to make sure
-        # that the policy is using the same normalization stats as the original training process.
-        if data_config.asset_id is None:
-            raise ValueError("Asset id is required to load norm stats.")
-        norm_stats = _checkpoints.load_norm_stats(checkpoint_dir / "assets", data_config.asset_id)
 
     # Determine the device to use for PyTorch models
     if is_pytorch and pytorch_device is None:
@@ -72,23 +86,29 @@ def create_trained_policy(
         except ImportError:
             pytorch_device = "cpu"
 
+    metadata = train_config.policy_metadata
+    use_quantiles = data_config.use_quantile_norm
+    if norm_task_id is not None:
+        metadata = {**(metadata or {}), "norm_task_id": norm_task_id}
+        use_quantiles = False
+
     return _policy.Policy(
         model,
         transforms=[
             *repack_transforms.inputs,
             transforms.InjectDefaultPrompt(default_prompt),
             *data_config.data_transforms.inputs,
-            transforms.Normalize(norm_stats, use_quantiles=data_config.use_quantile_norm),
+            transforms.Normalize(norm_stats, use_quantiles=use_quantiles),
             *data_config.model_transforms.inputs,
         ],
         output_transforms=[
             *data_config.model_transforms.outputs,
-            transforms.Unnormalize(norm_stats, use_quantiles=data_config.use_quantile_norm),
+            transforms.Unnormalize(norm_stats, use_quantiles=use_quantiles),
             *data_config.data_transforms.outputs,
             *repack_transforms.outputs,
         ],
         sample_kwargs=sample_kwargs,
-        metadata=train_config.policy_metadata,
+        metadata=metadata,
         is_pytorch=is_pytorch,
         pytorch_device=pytorch_device if is_pytorch else None,
     )

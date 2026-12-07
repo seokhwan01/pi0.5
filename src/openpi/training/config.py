@@ -62,6 +62,12 @@ class AssetsConfig:
 
 
 @dataclasses.dataclass(frozen=True)
+class TaskNormStats:
+    suite_task_id: int
+    stats: dict[str, _transforms.NormStats]
+
+
+@dataclasses.dataclass(frozen=True)
 class DataConfig:
     # LeRobot repo id. If None, fake data will be created.
     repo_id: str | None = None
@@ -69,7 +75,9 @@ class DataConfig:
     asset_id: str | None = None
     # Contains precomputed normalization stats. If None, normalization will not be performed.
     norm_stats: dict[str, _transforms.NormStats] | None = None
-    
+    # Optional LeRobot task_index to normalization statistics mapping for a mixed-task dataset.
+    task_norm_stats: dict[int, TaskNormStats] = dataclasses.field(default_factory=dict, repr=False)
+
     sample_indices_path: str | None = None
     lerobot_root: str | None = None
 

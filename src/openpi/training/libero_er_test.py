@@ -5,7 +5,11 @@ import numpy as np
 import pytest
 
 from openpi import transforms
+from openpi.models import model
 from openpi.models import pi0_config
+from openpi.policies import policy as policy_module
+from openpi.policies import policy_config
+from openpi.training import checkpoints
 from openpi.training import config
 from openpi.training import data_loader
 from openpi.training.libero_er import ReplayBatchSampler
@@ -65,7 +69,8 @@ def test_replay_batches_cycle_each_pool_independently_and_resume():
     assert list(islice(resumed, 7)) == batches[7:]
 
 
-def test_replay_loader_mixes_global_frames_from_one_dataset(monkeypatch, tmp_path):
+@pytest.mark.parametrize("per_task_norm", [False, True])
+def test_replay_loader_mixes_global_frames_from_one_dataset(monkeypatch, tmp_path, per_task_norm):
     class ToyDataset:
         def __len__(self):
             return 12
@@ -100,17 +105,29 @@ def test_replay_loader_mixes_global_frames_from_one_dataset(monkeypatch, tmp_pat
     monkeypatch.setattr(data_loader.lerobot_dataset, "LeRobotDataset", make_dataset)
     current_path = tmp_path / "current.npy"
     np.save(current_path, [0, 4, 8, 10])
+    task_norm_stats = {}
+    if per_task_norm:
+        for task_index, suite_task_id in enumerate((5, 8)):
+            stats = transforms.NormStats(mean=np.array([task_index + 1.0]), std=np.array([task_index + 2.0]))
+            task_norm_stats[task_index] = config.TaskNormStats(suite_task_id, {"state": stats, "actions": stats})
+
+    def repack(sample):
+        return {key: value for key, value in sample.items() if key != "task_index"}
+
     loader = data_loader.create_torch_data_loader(
         config.DataConfig(
             repo_id="local/fixture",
             sample_indices_path=str(current_path),
             prompt_from_task=True,
+            repack_transforms=transforms.Group(inputs=[repack]),
             model_transforms=transforms.Group(inputs=[tokenize]),
+            task_norm_stats=task_norm_stats,
+            use_quantile_norm=per_task_norm,
         ),
         pi0_config.Pi0Config(),
         action_horizon=10,
         batch_size=2,
-        skip_norm_stats=True,
+        skip_norm_stats=not per_task_norm,
         num_batches=4,
         replay_indices=np.array([1, 3, 5, 7]),
         start_batch=2,
@@ -120,10 +137,40 @@ def test_replay_loader_mixes_global_frames_from_one_dataset(monkeypatch, tmp_pat
         np.testing.assert_array_equal(obs.state, actions[:, 0])
         np.testing.assert_array_equal(obs.tokenized_prompt, [[10], [20]])
         current, replay = np.asarray(obs.state).ravel().tolist()
-        current_frames.append(current)
-        replay_frames.append(replay)
+        current_frames.append(round(2 * current + 1) if per_task_norm else current)
+        replay_frames.append(round(3 * replay + 2) if per_task_norm else replay)
     assert len(current_frames) == len(replay_frames) == 4
     assert set(current_frames) <= {0, 4, 8, 10}
     assert set(replay_frames) <= {1, 3, 5, 7}
     assert len(opens) == 1
     assert opens[0][1]["delta_timestamps"]["actions"] == [step / 10 for step in range(10)]
+
+
+def test_er_checkpoint_restores_normalization_for_the_evaluation_task(monkeypatch, tmp_path):
+    task_stats = {}
+    for dataset_id, suite_id in ((31, 5), (35, 8)):
+        stats = transforms.NormStats(mean=np.array([suite_id + 1.0]), std=np.array([float(suite_id)]))
+        task_stats[dataset_id] = config.TaskNormStats(suite_id, {"actions": stats})
+    data = config.DataConfig(asset_id="fixture/libero", task_norm_stats=task_stats, use_quantile_norm=True)
+    manager = SimpleNamespace(save=lambda step, items: items["assets"](tmp_path / "assets"))
+    monkeypatch.setattr(checkpoints, "_split_params", lambda state: (None, None))
+    checkpoints.save_state(manager, None, SimpleNamespace(data_config=lambda: data), step=9999)
+
+    model_config = SimpleNamespace(load=lambda params: None)
+    train_config = SimpleNamespace(
+        model=model_config, data=SimpleNamespace(create=lambda *_: data), assets_dirs=tmp_path, policy_metadata=None
+    )
+    monkeypatch.setattr(model, "restore_params", lambda *_a, **_kw: {})
+    monkeypatch.setattr(policy_module, "Policy", lambda _model, **kwargs: kwargs)
+    with pytest.raises(ValueError, match="--policy.norm-task-id"):
+        policy_config.create_trained_policy(train_config, tmp_path)
+    with pytest.raises(FileNotFoundError, match="task_01"):
+        policy_config.create_trained_policy(train_config, tmp_path, norm_task_id=1)
+    for suite_id in (5, 8):
+        policy = policy_config.create_trained_policy(train_config, tmp_path, norm_task_id=suite_id)
+        assert policy["metadata"]["norm_task_id"] == suite_id
+        raw = np.array([3 * suite_id + 1.0])
+        normalized = transforms.compose(policy["transforms"])({"actions": raw})["actions"]
+        np.testing.assert_allclose(normalized, [2.0], atol=1e-6)
+        action = transforms.compose(policy["output_transforms"])({"actions": normalized})["actions"]
+        np.testing.assert_allclose(action, raw, atol=1e-6)

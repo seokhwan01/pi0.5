@@ -71,8 +71,15 @@ def save_state(
     def save_assets(directory: epath.Path):
         # Save the normalization stats.
         data_config = data_loader.data_config()
+        if data_config.asset_id is None:
+            return
+        if data_config.task_norm_stats:
+            for task in data_config.task_norm_stats.values():
+                asset_id = _normalize.task_asset_id(data_config.asset_id, task.suite_task_id)
+                _normalize.save(directory / asset_id, task.stats)
+            return
         norm_stats = data_config.norm_stats
-        if norm_stats is not None and data_config.asset_id is not None:
+        if norm_stats is not None:
             _normalize.save(directory / data_config.asset_id, norm_stats)
 
     # Split params that can be used for inference into a separate item.

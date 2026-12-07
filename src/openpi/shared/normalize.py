@@ -131,6 +131,10 @@ def deserialize_json(data: str) -> dict[str, NormStats]:
     return _NormStatsDict(**json.loads(data)).norm_stats
 
 
+def task_asset_id(asset_id: str, task_id: int) -> str:
+    return f"{asset_id}/task_{task_id:02d}"
+
+
 def save(directory: pathlib.Path | str, norm_stats: dict[str, NormStats]) -> None:
     """Save the normalization stats to a directory."""
     path = pathlib.Path(directory) / "norm_stats.json"
