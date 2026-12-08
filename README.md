@@ -426,6 +426,17 @@ CUDA_VISIBLE_DEVICES=6,7 uv run --no-sync scripts/train_libero10_lora.py \
 - **체크포인트 단계 통계로 평가:** 서버에 `--policy.stage-norm-task-id <마지막으로 학습한 LIBERO ID>`를 지정합니다. 논문 순서의 `task_04/9999`는 마지막 학습 태스크가 ID `1`이므로 서버를 `--policy.stage-norm-task-id 1`로 한 번 띄우고, 클라이언트에서 `--args.task-ids 5 8 7 0 1`을 평가합니다. 추론 요청에는 평가 태스크 ID를 넣지 않으며, 전체 평가에 ID `1` 통계를 적용합니다. 결과 JSON에 선택한 `stage_norm_task_id`가 기록됩니다.
 - **평가 태스크별 통계로 평가:** 서버에 `--policy.norm-task-id <평가할 LIBERO ID>`를 지정하고, 클라이언트의 `--args.task-ids`에도 그 ID 하나를 지정합니다. 예를 들어 `task_04/9999`로 책 넣기를 평가하려면 양쪽에 ID `5`를 지정합니다. 태스크마다 서버를 다시 띄우고 결과 JSON 경로를 따로 지정합니다.
 
+평가 태스크별 통계로 자동 평가하려면 데스크톱에서 아래 명령을 한 번 실행합니다. `yina_server`는 SSH 별칭입니다. 스크립트는 체크포인트의 `completed.json`에서 학습 순서를 읽고, 태스크마다 GPU 서버를 해당 통계로 띄운 뒤 로컬 MuJoCo 평가를 실행합니다. 기본값은 태스크당 50회입니다. 이전 5회 평가와 맞추려면 `--trials-per-task 5`를 추가합니다.
+
+```bash
+python3 scripts/eval_libero_per_task.py \
+  --ssh-host yina_server --remote-root /home/yina/seokhwan/openpi --gpu 6 \
+  --checkpoint checkpoints/pi05_libero_seq_lora/seq_lora_er1000_paper_quantile_seed42/task_04/9999 \
+  --output data/libero10_seq_lora_er1000_paper_quantile_seed42_eval_own_norm/task_04.json
+```
+
+합산 결과는 `--output`에, 태스크별 JSON과 로그는 옆의 `task_04_details/`에 저장합니다. 같은 명령으로 재실행하면 저장된 태스크는 건너뜁니다. 기본 포트 `18023`이 사용 중이면 `--port`를 바꾸고, 영상이 필요하면 `--save-videos`를 추가합니다.
+
 네 실험 모두 W&B 기록이 기본으로 켜져 있습니다. 서버에서 W&B에 로그인하고 `WANDB_PROJECT`와 `WANDB_ENTITY`로 프로젝트와 계정을 지정할 수 있습니다. 태스크별 W&B 런 ID는 `wandb_id.txt`에 저장합니다. 업로드를 끄려면 학습 명령에 `--no-wandb-enabled`를 붙입니다. 두 JAX 실험은 각 단계의 `metrics.jsonl`에도 학습 지표를 기록합니다.
 
 ### 서버 추론과 로컬 평가
