@@ -11,6 +11,45 @@ import optax
 REPLAY_FILE = "dmpel_coefficients.npz"
 
 
+def _orthogonal_factor(initial, previous, *, packed_projections):
+    # Keep the scanned transformer layer axis and, for packed weights, the projection axis.
+    groups = initial.shape[: 2 if packed_projections else 1]
+    candidate = initial.astype(jnp.float32).reshape((*groups, -1))
+    basis_input = jnp.stack([factor.astype(jnp.float32).reshape(candidate.shape) for factor in previous], axis=-1)
+    basis, _ = jnp.linalg.qr(basis_input, mode="reduced")
+
+    def remove_projection(vector):
+        coordinates = jnp.einsum("...di,...d->...i", basis, vector)
+        return vector - jnp.einsum("...di,...i->...d", basis, coordinates)
+
+    residual = remove_projection(remove_projection(candidate))
+    norm = jnp.linalg.norm(residual, axis=-1, keepdims=True)
+    tolerance = 1e-6 * jnp.linalg.norm(candidate, axis=-1, keepdims=True)
+    # A coordinate with the smallest projection onto the old basis gives a stable fallback.
+    coordinate = jnp.argmin(jnp.sum(jnp.square(basis), axis=-1), axis=-1)
+    fallback = remove_projection(jax.nn.one_hot(coordinate, candidate.shape[-1]))
+    residual = jnp.where(norm > tolerance, residual, fallback)
+    unit = residual / jnp.linalg.norm(residual, axis=-1, keepdims=True)
+    return unit.reshape(initial.shape).astype(initial.dtype)
+
+
+def initialize_expert(params, expert_index):
+    """Initialize the new A factors against the experts restored from the prior task."""
+    previous_state = params.flat_state()
+    suffix = f"_a_expert_{expert_index}"
+
+    def initialize(path, parameter):
+        name = path[-1]
+        if not (isinstance(name, str) and "lora" in name and name.endswith(suffix)):
+            return parameter
+        prefix = name.removesuffix(str(expert_index))
+        previous = [previous_state[(*path[:-1], f"{prefix}{i}")].value for i in range(expert_index)]
+        packed = name.startswith("gating_einsum_") or path[-2].startswith(("kv_einsum", "qkv_einsum"))
+        return parameter.replace(value=_orthogonal_factor(parameter.value, previous, packed_projections=packed))
+
+    return params.map(initialize)
+
+
 def _fit_router(router, queries, coefficients, steps):
     graph, params = nnx.split(router)
     optimizer = optax.adamw(1e-3)

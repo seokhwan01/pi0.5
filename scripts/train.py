@@ -26,6 +26,7 @@ import openpi.shared.nnx_utils as nnx_utils
 import openpi.training.checkpoints as _checkpoints
 import openpi.training.config as _config
 import openpi.training.data_loader as _data_loader
+import openpi.training.dmpel as _dmpel
 import openpi.training.optimizer as _optimizer
 import openpi.training.sharding as sharding
 import openpi.training.utils as training_utils
@@ -107,9 +108,12 @@ def init_train_state(
             model = nnx.merge(graphdef, state)
 
         params = nnx.state(model)
+        experts = getattr(config.model, "dmpel_experts", 0)
+        if experts > 1 and partial_params is not None:
+            params = _dmpel.initialize_expert(params, experts - 1)
         # Convert frozen params to bfloat16.
         cast_filter = config.freeze_filter
-        if getattr(config.model, "dmpel_experts", 0):
+        if experts:
             # Preserve the exact saved values of old LoRA experts.
             cast_filter = nnx.All(cast_filter, nnx.Not(nnx_utils.PathRegex(r".*lora.*_expert_[0-9]+")))
         params = nnx_utils.state_map(params, cast_filter, lambda p: p.replace(p.value.astype(jnp.bfloat16)))

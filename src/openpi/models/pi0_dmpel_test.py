@@ -117,3 +117,28 @@ def test_pi05_dmpel_stage_and_inference(monkeypatch, tmp_path):
 class ReplayState:
     model_def: object
     params: object
+
+
+def test_initialize_expert_is_orthogonal_to_restored_factors():
+    key0, key1, key2 = jax.random.split(jax.random.key(5), 3)
+    shape = (2, 2, 8, 2)
+    restored_a0 = jax.random.normal(key0, shape)
+    restored_a1 = restored_a0 + jax.random.normal(key1, shape)
+    initial_a2 = jax.random.normal(key2, shape).at[0, 0].set(restored_a0[0, 0])
+    params = nnx.State(
+        {
+            "kv_einsum_1": {
+                "lora_a_expert_0": nnx.Param(restored_a0).to_state(),
+                "lora_a_expert_1": nnx.Param(restored_a1).to_state(),
+                "lora_a_expert_2": nnx.Param(initial_a2).to_state(),
+                "lora_b_expert_2": nnx.Param(jnp.zeros(shape)).to_state(),
+            }
+        }
+    )
+    updated = jax.jit(lambda state: dmpel.initialize_expert(state, 2))(params)["kv_einsum_1"]
+    new_a = updated["lora_a_expert_2"].value
+    for i, previous in enumerate((restored_a0, restored_a1)):
+        np.testing.assert_allclose(jnp.sum(previous * new_a, axis=(-2, -1)), 0, atol=5e-6)
+        np.testing.assert_array_equal(updated[f"lora_a_expert_{i}"].value, previous)
+    np.testing.assert_allclose(jnp.linalg.norm(new_a, axis=(-2, -1)), 1, atol=1e-6)
+    np.testing.assert_array_equal(updated["lora_b_expert_2"].value, 0)
