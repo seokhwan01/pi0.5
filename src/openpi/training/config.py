@@ -1043,7 +1043,7 @@ if len({config.name for config in _CONFIGS}) != len(_CONFIGS):
 def _dmpel_config(baseline: TrainConfig) -> TrainConfig:
     model = dataclasses.replace(baseline.model, dmpel_experts=1)
     return dataclasses.replace(
-        baseline, name="pi05_libero_dmpel", model=model, freeze_filter=model.get_freeze_filter()
+        baseline, name="pi05_libero_dmpel", model=model, freeze_filter=model.get_freeze_filter(), batch_size=8
     )
 
 

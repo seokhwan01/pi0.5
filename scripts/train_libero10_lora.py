@@ -37,7 +37,7 @@ def parse_args():
     parser.add_argument("--base-params", default=BASE_PARAMS, help="JAX params directory for pi05_base.")
     parser.add_argument("--checkpoint-base-dir", type=Path, default=Path("checkpoints"))
     parser.add_argument("--steps-per-task", type=int, default=10_000)
-    parser.add_argument("--batch-size", type=int, default=1)
+    parser.add_argument("--batch-size", type=int, help="Training batch size (default: 8 with --dmpel, otherwise 1).")
     replay = parser.add_mutually_exclusive_group()
     replay.add_argument(
         "--replay-2pct",
@@ -74,6 +74,8 @@ def parse_args():
     )
     parser.add_argument("--stage", type=int, choices=range(10), help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.batch_size is None:
+        args.batch_size = 8 if args.dmpel else 1
     if args.dmpel_replay_steps < 0:
         parser.error("--dmpel-replay-steps must be nonnegative")
     if args.exp_name in ("", ".", "..") or Path(args.exp_name).name != args.exp_name:
