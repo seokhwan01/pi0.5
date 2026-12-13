@@ -1,3 +1,4 @@
+import dataclasses
 import logging
 
 import einops
@@ -63,12 +64,39 @@ def posemb_sincos(
     return jnp.concatenate([jnp.sin(sinusoid_input), jnp.cos(sinusoid_input)], axis=-1)
 
 
+class DmpelRouter(nnx.Module):
+    """Route the language and action stacks separately from a frozen prompt embedding."""
+
+    def __init__(self, width, experts, *, rngs):
+        self.experts = experts
+        self.input = nnx.Linear(width, 256, rngs=rngs)
+        self.hidden = nnx.Linear(256, 256, rngs=rngs)
+        self.output = nnx.Linear(256, 2 * experts, rngs=rngs)
+        probability = 0.5 / min(3, experts)
+        self.output.bias.value = jnp.full_like(self.output.bias.value, jnp.log(probability / (1 - probability)))
+
+    def __call__(self, query):
+        scores = self.output(jax.nn.gelu(self.hidden(jax.nn.gelu(self.input(query)))))
+        coefficients = (2 * jax.nn.sigmoid(scores)).reshape((-1, 2, self.experts))
+        _, indices = jax.lax.top_k(coefficients, min(3, self.experts))
+        selected = jnp.any(jax.nn.one_hot(indices, self.experts, dtype=bool), axis=-2)
+        return jnp.where(selected, coefficients, 0)
+
+
 class Pi0(_model.BaseModel):
     def __init__(self, config: pi0_config.Pi0Config, rngs: nnx.Rngs):
         super().__init__(config.action_dim, config.action_horizon, config.max_token_len)
         self.pi05 = config.pi05
         paligemma_config = _gemma.get_config(config.paligemma_variant)
         action_expert_config = _gemma.get_config(config.action_expert_variant)
+        self.dmpel_experts = config.dmpel_experts
+        if self.dmpel_experts:
+            for gemma_config in (paligemma_config, action_expert_config):
+                gemma_config.lora_configs = {
+                    name: dataclasses.replace(lora_config, experts=self.dmpel_experts)
+                    for name, lora_config in gemma_config.lora_configs.items()
+                }
+            self.dmpel_lora_router = DmpelRouter(paligemma_config.width, self.dmpel_experts, rngs=rngs)
         # TODO: rewrite gemma in NNX. For now, use bridge.
         llm = nnx_bridge.ToNNX(
             _gemma.Module(
@@ -101,6 +129,19 @@ class Pi0(_model.BaseModel):
 
         # This attribute gets automatically set by model.train() and model.eval().
         self.deterministic = True
+
+    def dmpel_query(self, observation):
+        if observation.tokenized_prompt is None or observation.tokenized_prompt_mask is None:
+            raise ValueError("DMPEL requires tokenized prompts and their masks")
+        embeddings = self.PaliGemma.llm(observation.tokenized_prompt, method="embed").astype(jnp.float32)
+        mask = observation.tokenized_prompt_mask[..., None]
+        pooled = jnp.sum(jnp.where(mask, embeddings, 0), axis=1)
+        return jax.lax.stop_gradient(pooled / jnp.maximum(jnp.sum(mask, axis=1), 1))
+
+    def _dmpel_coefficients(self, observation):
+        if self.dmpel_experts:
+            return self.dmpel_lora_router(self.dmpel_query(observation))
+        return None
 
     @at.typecheck
     def embed_prefix(
@@ -207,7 +248,11 @@ class Pi0(_model.BaseModel):
         attn_mask = make_attn_mask(input_mask, ar_mask)
         positions = jnp.cumsum(input_mask, axis=1) - 1
         (prefix_out, suffix_out), _ = self.PaliGemma.llm(
-            [prefix_tokens, suffix_tokens], mask=attn_mask, positions=positions, adarms_cond=[None, adarms_cond]
+            [prefix_tokens, suffix_tokens],
+            mask=attn_mask,
+            positions=positions,
+            adarms_cond=[None, adarms_cond],
+            coefficients=self._dmpel_coefficients(observation),
         )
         v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
 
@@ -234,7 +279,10 @@ class Pi0(_model.BaseModel):
         prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
         prefix_attn_mask = make_attn_mask(prefix_mask, prefix_ar_mask)
         positions = jnp.cumsum(prefix_mask, axis=1) - 1
-        _, kv_cache = self.PaliGemma.llm([prefix_tokens, None], mask=prefix_attn_mask, positions=positions)
+        coefficients = self._dmpel_coefficients(observation)
+        _, kv_cache = self.PaliGemma.llm(
+            [prefix_tokens, None], mask=prefix_attn_mask, positions=positions, coefficients=coefficients
+        )
 
         def step(carry):
             x_t, time = carry
@@ -264,6 +312,7 @@ class Pi0(_model.BaseModel):
                 positions=positions,
                 kv_cache=kv_cache,
                 adarms_cond=[None, adarms_cond],
+                coefficients=coefficients,
             )
             assert prefix_out is None
             v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])

@@ -1,3 +1,4 @@
+import dataclasses
 import logging
 import os
 import pathlib
@@ -83,7 +84,12 @@ def create_trained_policy(
         model = train_config.model.load_pytorch(train_config, weight_path)
         model.paligemma_with_expert.to_bfloat16_for_selected_params("bfloat16")
     else:
-        model = train_config.model.load(_model.restore_params(checkpoint_dir / "params", dtype=jnp.bfloat16))
+        params = _model.restore_params(checkpoint_dir / "params", dtype=jnp.bfloat16)
+        model_config = train_config.model
+        if getattr(model_config, "dmpel_experts", 0):
+            experts = params["dmpel_lora_router"]["output"]["bias"].shape[0] // 2
+            model_config = dataclasses.replace(model_config, dmpel_experts=experts)
+        model = model_config.load(params)
 
     # Determine the device to use for PyTorch models
     if is_pytorch and pytorch_device is None:

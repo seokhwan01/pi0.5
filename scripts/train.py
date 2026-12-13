@@ -1,3 +1,4 @@
+from collections.abc import Callable
 import dataclasses
 import functools
 import json
@@ -107,7 +108,11 @@ def init_train_state(
 
         params = nnx.state(model)
         # Convert frozen params to bfloat16.
-        params = nnx_utils.state_map(params, config.freeze_filter, lambda p: p.replace(p.value.astype(jnp.bfloat16)))
+        cast_filter = config.freeze_filter
+        if getattr(config.model, "dmpel_experts", 0):
+            # Preserve the exact saved values of old LoRA experts.
+            cast_filter = nnx.All(cast_filter, nnx.Not(nnx_utils.PathRegex(r".*lora.*_expert_[0-9]+")))
+        params = nnx_utils.state_map(params, cast_filter, lambda p: p.replace(p.value.astype(jnp.bfloat16)))
 
         return training_utils.TrainState(
             step=0,
@@ -217,7 +222,14 @@ def _trim_metrics_to_checkpoint(path: Path, completed_steps: int):
     tmp.replace(path)
 
 
-def main(config: _config.TrainConfig, *, metrics_path: Path | None = None, replay_indices: np.ndarray | None = None):
+def main(
+    config: _config.TrainConfig,
+    *,
+    metrics_path: Path | None = None,
+    replay_indices: np.ndarray | None = None,
+    before_final_checkpoint: Callable[[training_utils.TrainState, _model.Observation], training_utils.TrainState]
+    | None = None,
+):
     init_logging()
     logging.info(f"Running on: {platform.node()}")
 
@@ -254,6 +266,7 @@ def main(config: _config.TrainConfig, *, metrics_path: Path | None = None, repla
     )
     data_iter = iter(data_loader)
     batch = next(data_iter)
+    stage_observation = batch[0] if before_final_checkpoint is not None else None
     logging.info(f"Initialized data loader:\n{training_utils.array_tree_to_info(batch)}")
 
     # Log images from first batch to sanity check.
@@ -305,6 +318,10 @@ def main(config: _config.TrainConfig, *, metrics_path: Path | None = None, repla
             wandb.log(reduced_info, step=step)
             infos = []
         batch = next(data_iter)
+
+        if step == config.num_train_steps - 1 and before_final_checkpoint is not None:
+            with sharding.set_mesh(mesh):
+                train_state = before_final_checkpoint(train_state, stage_observation)
 
         if (step % config.save_interval == 0 and step > start_step) or step == config.num_train_steps - 1:
             _checkpoints.save_state(checkpoint_manager, train_state, data_loader, step)

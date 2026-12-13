@@ -32,9 +32,17 @@ class Pi0Config(_model.BaseModelConfig):
     # This config option is not used directly by the model, but it is read by the ModelTransformFactory.
     discrete_state_input: bool = None  # type: ignore
 
+    dmpel_experts: int = 0
+
     pytorch_compile_mode: str | None = "max-autotune"
 
     def __post_init__(self):
+        if self.dmpel_experts < 0:
+            raise ValueError("dmpel_experts must be nonnegative")
+        if self.dmpel_experts and (
+            not self.pi05 or "lora" not in self.paligemma_variant or "lora" not in self.action_expert_variant
+        ):
+            raise ValueError("DMPEL requires Pi0.5 with LoRA enabled in both Gemma stacks")
         if self.max_token_len is None:
             object.__setattr__(self, "max_token_len", 200 if self.pi05 else 48)
         if self.discrete_state_input is None:
@@ -87,6 +95,10 @@ class Pi0Config(_model.BaseModelConfig):
 
     def get_freeze_filter(self) -> nnx.filterlib.Filter:
         """Returns the freeze filter based on the model config."""
+        if self.dmpel_experts:
+            new_expert = nnx_utils.PathRegex(rf".*lora.*_expert_{self.dmpel_experts - 1}")
+            return nnx.All(nnx_utils.PathRegex(r"PaliGemma/llm/.*"), nnx.Not(new_expert))
+
         filters = []
         has_lora = False
         gemma_params_filter = nnx_utils.PathRegex(".*llm.*")

@@ -1040,6 +1040,16 @@ _CONFIGS = [
 
 if len({config.name for config in _CONFIGS}) != len(_CONFIGS):
     raise ValueError("Config names must be unique.")
+def _dmpel_config(baseline: TrainConfig) -> TrainConfig:
+    model = dataclasses.replace(baseline.model, dmpel_experts=1)
+    return dataclasses.replace(
+        baseline, name="pi05_libero_dmpel", model=model, freeze_filter=model.get_freeze_filter()
+    )
+
+
+_CONFIGS.append(_dmpel_config(next(config for config in _CONFIGS if config.name == "pi05_libero_seq_lora")))
+
+
 _CONFIGS_DICT = {config.name: config for config in _CONFIGS}
 
 

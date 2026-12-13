@@ -1,7 +1,8 @@
-"""Train Pi0.5 SeqLoRA with optional experience replay on LIBERO-10."""
+"""Train Pi0.5 SeqLoRA, experience replay, or DMPEL on LIBERO-10."""
 
 import argparse
 import dataclasses
+import functools
 import hashlib
 import json
 import logging
@@ -24,6 +25,7 @@ from openpi.training.libero_er import select_replay_indices
 from openpi.training.libero_er import select_replay_indices_by_percent
 
 CONFIG_NAME = "pi05_libero_seq_lora"
+DMPEL_CONFIG_NAME = "pi05_libero_dmpel"
 ASSET_ID = "physical-intelligence/libero"
 BASE_PARAMS = "gs://openpi-assets/checkpoints/pi05_base/params"
 
@@ -56,6 +58,8 @@ def parse_args():
         type=int,
         help="Store a fixed number of samples per prior task; mix current and replay evenly.",
     )
+    replay.add_argument("--dmpel", action="store_true", help="Train routed LoRA experts with coefficient replay.")
+    parser.add_argument("--dmpel-replay-steps", type=int, default=100)
     parser.add_argument("--fsdp-devices", type=int, default=1)
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--save-interval", type=int, default=1000)
@@ -70,6 +74,8 @@ def parse_args():
     )
     parser.add_argument("--stage", type=int, choices=range(10), help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.dmpel_replay_steps < 0:
+        parser.error("--dmpel-replay-steps must be nonnegative")
     if args.exp_name in ("", ".", "..") or Path(args.exp_name).name != args.exp_name:
         parser.error("--exp-name must be a single directory name")
     if min(args.steps_per_task, args.batch_size, args.fsdp_devices, args.save_interval) <= 0 or args.num_workers < 0:
@@ -103,7 +109,9 @@ def final_checkpoint(run_dir, stage, steps):
 
 
 def checkpoint_is_complete(path, task_ids=None):
-    norm_assets = [ASSET_ID] if task_ids is None else [normalize.task_asset_id(ASSET_ID, task_id) for task_id in task_ids]
+    norm_assets = (
+        [ASSET_ID] if task_ids is None else [normalize.task_asset_id(ASSET_ID, task_id) for task_id in task_ids]
+    )
     return (
         (path / "params").is_dir()
         and (path / "train_state").is_dir()
@@ -111,11 +119,24 @@ def checkpoint_is_complete(path, task_ids=None):
     )
 
 
+def config_name(args):
+    return DMPEL_CONFIG_NAME if args.dmpel else CONFIG_NAME
+
+
+def dmpel_replay_path(run_dir, stage):
+    from openpi.training.dmpel import REPLAY_FILE
+
+    return stage_dir(run_dir, stage) / REPLAY_FILE
+
+
 def make_stage_config(args, plan, run_dir, stage):
     from openpi.training import config
     from openpi.training import weight_loaders
 
-    template = config.get_config(CONFIG_NAME)
+    template = config.get_config(config_name(args))
+    if args.dmpel:
+        model = dataclasses.replace(template.model, dmpel_experts=stage + 1)
+        template = dataclasses.replace(template, model=model, freeze_filter=model.get_freeze_filter())
     tasks = plan["tasks"]
     indices = args.plan.parent / tasks[stage]["indices"]
     norm_mode = plan.get("normalization")
@@ -150,7 +171,7 @@ def make_stage_config(args, plan, run_dir, stage):
     return dataclasses.replace(
         template,
         data=data,
-        weight_loader=weight_loaders.CheckpointWeightLoader(source),
+        weight_loader=weight_loaders.CheckpointWeightLoader(source, reset_dmpel_router=args.dmpel),
         checkpoint_base_dir=str(args.checkpoint_base_dir),
         exp_name=f"{args.exp_name}/task_{stage:02d}",
         project_name=os.environ.get("WANDB_PROJECT") or template.project_name,
@@ -226,14 +247,29 @@ def train_stage(args, plan, run_dir):
             args.batch_size // 2,
         )
     logging.info("Starting stage %d for suite task %d", args.stage, plan["tasks"][args.stage]["suite_task_id"])
-    train.main(train_config, metrics_path=train_config.checkpoint_dir / "metrics.jsonl", replay_indices=replay_indices)
+    finalize = None
+    if args.dmpel:
+        from openpi.training import dmpel
+
+        finalize = functools.partial(
+            dmpel.finish_stage,
+            prior=[dmpel_replay_path(run_dir, stage) for stage in range(args.stage)],
+            destination=dmpel_replay_path(run_dir, args.stage),
+            replay_steps=args.dmpel_replay_steps,
+        )
+    train.main(
+        train_config,
+        metrics_path=train_config.checkpoint_dir / "metrics.jsonl",
+        replay_indices=replay_indices,
+        before_final_checkpoint=finalize,
+    )
 
 
 def run_sequence(args, plan, plan_hash, run_dir):
     norm_mode = plan.get("normalization")
     per_task_norm = norm_mode in PER_TASK_NORMALIZATION_MODES
     signature = {
-        "config": CONFIG_NAME,
+        "config": config_name(args),
         "plan_hash": plan_hash,
         "base_params": args.base_params,
         "steps_per_task": args.steps_per_task,
@@ -241,6 +277,8 @@ def run_sequence(args, plan, plan_hash, run_dir):
         "fsdp_devices": args.fsdp_devices,
         "seed": args.seed,
     }
+    if args.dmpel:
+        signature["dmpel_replay_steps"] = args.dmpel_replay_steps
     if per_task_norm:
         signature["normalization"] = norm_mode
     run_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -279,7 +317,7 @@ def run_sequence(args, plan, plan_hash, run_dir):
                 "plan_hash": plan_hash,
                 "steps": args.steps_per_task,
                 "checkpoint_step": args.steps_per_task - 1,
-                "policy_config": CONFIG_NAME,
+                "policy_config": config_name(args),
             }
             if counts:
                 metadata["replay_samples"] = sum(counts[:stage])
@@ -298,15 +336,17 @@ def run_sequence(args, plan, plan_hash, run_dir):
                 )
                 if not checkpoint_is_complete(checkpoint, norm_task_ids):
                     raise FileNotFoundError(f"Final task checkpoint is incomplete: {checkpoint}")
+            if args.dmpel and not dmpel_replay_path(run_dir, stage).is_file():
+                raise FileNotFoundError(f"DMPEL stage {stage} is missing its coefficient replay file")
             write_json(marker, metadata)
-            logging.info("Stage %d complete. Serve %s with config %s", stage, checkpoint, CONFIG_NAME)
+            logging.info("Stage %d complete. Serve %s with config %s", stage, checkpoint, config_name(args))
 
 
 def main():
     logging.basicConfig(level=logging.INFO)
     args = parse_args()
     plan, plan_hash = load_plan(args.plan)
-    run_dir = args.checkpoint_base_dir / CONFIG_NAME / args.exp_name
+    run_dir = args.checkpoint_base_dir / config_name(args) / args.exp_name
     if args.stage is None:
         run_sequence(args, plan, plan_hash, run_dir)
     else:

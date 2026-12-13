@@ -46,10 +46,13 @@ class CheckpointWeightLoader(WeightLoader):
     """
 
     params_path: str
+    reset_dmpel_router: bool = False
 
     def load(self, params: at.Params) -> at.Params:
         # We are loading np.ndarray and relying on the training code to properly convert and shard the params.
         loaded_params = _model.restore_params(download.maybe_download(self.params_path), restore_type=np.ndarray)
+        if self.reset_dmpel_router:
+            loaded_params.pop("dmpel_lora_router", None)
         # Add all missing LoRA weights.
         return _merge_params(loaded_params, params, missing_regex=".*lora.*")
 
