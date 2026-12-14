@@ -1038,17 +1038,24 @@ _CONFIGS = [
     *polaris_config.get_polaris_configs(),
 ]
 
-if len({config.name for config in _CONFIGS}) != len(_CONFIGS):
-    raise ValueError("Config names must be unique.")
-def _dmpel_config(baseline: TrainConfig) -> TrainConfig:
-    model = dataclasses.replace(baseline.model, dmpel_experts=1)
+
+def _dmpel_config(baseline: TrainConfig, *, multimodal: bool = False) -> TrainConfig:
+    model = dataclasses.replace(baseline.model, dmpel_experts=1, dmpel_multimodal=multimodal)
     return dataclasses.replace(
-        baseline, name="pi05_libero_dmpel", model=model, freeze_filter=model.get_freeze_filter(), batch_size=8
+        baseline,
+        name="pi05_libero_dmpel_multimodal" if multimodal else "pi05_libero_dmpel",
+        model=model,
+        freeze_filter=model.get_freeze_filter(),
+        batch_size=16 if multimodal else 8,
     )
 
 
-_CONFIGS.append(_dmpel_config(next(config for config in _CONFIGS if config.name == "pi05_libero_seq_lora")))
+_libero_lora = next(config for config in _CONFIGS if config.name == "pi05_libero_seq_lora")
+_CONFIGS.extend([_dmpel_config(_libero_lora), _dmpel_config(_libero_lora, multimodal=True)])
 
+
+if len({config.name for config in _CONFIGS}) != len(_CONFIGS):
+    raise ValueError("Config names must be unique.")
 
 _CONFIGS_DICT = {config.name: config for config in _CONFIGS}
 

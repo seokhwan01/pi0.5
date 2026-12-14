@@ -8,6 +8,7 @@ import jax
 import jax.numpy as jnp
 from typing_extensions import override
 
+from openpi.models import dmpel
 from openpi.models import model as _model
 from openpi.models import pi0_config
 import openpi.models.gemma as _gemma
@@ -65,19 +66,20 @@ def posemb_sincos(
 
 
 class DmpelRouter(nnx.Module):
-    """Route the language and action stacks separately from a frozen prompt embedding."""
+    """Select up to three experts independently for each policy group."""
 
-    def __init__(self, width, experts, *, rngs):
+    def __init__(self, width, experts, *, rngs, groups=2):
+        self.groups = groups
         self.experts = experts
         self.input = nnx.Linear(width, 256, rngs=rngs)
         self.hidden = nnx.Linear(256, 256, rngs=rngs)
-        self.output = nnx.Linear(256, 2 * experts, rngs=rngs)
+        self.output = nnx.Linear(256, groups * experts, rngs=rngs)
         probability = 0.5 / min(3, experts)
         self.output.bias.value = jnp.full_like(self.output.bias.value, jnp.log(probability / (1 - probability)))
 
     def __call__(self, query):
         scores = self.output(jax.nn.gelu(self.hidden(jax.nn.gelu(self.input(query)))))
-        coefficients = (2 * jax.nn.sigmoid(scores)).reshape((-1, 2, self.experts))
+        coefficients = (2 * jax.nn.sigmoid(scores)).reshape((-1, self.groups, self.experts))
         _, indices = jax.lax.top_k(coefficients, min(3, self.experts))
         selected = jnp.any(jax.nn.one_hot(indices, self.experts, dtype=bool), axis=-2)
         return jnp.where(selected, coefficients, 0)
@@ -90,7 +92,27 @@ class Pi0(_model.BaseModel):
         paligemma_config = _gemma.get_config(config.paligemma_variant)
         action_expert_config = _gemma.get_config(config.action_expert_variant)
         self.dmpel_experts = config.dmpel_experts
-        if self.dmpel_experts:
+        self.dmpel_multimodal = config.dmpel_multimodal
+        if self.dmpel_multimodal:
+            # LIBERO has two real cameras. The right wrist slot is always padding.
+            self.router_views = ("base_0_rgb", "left_wrist_0_rgb")
+            self.router_state_dim = min(8, config.action_dim)
+            vision = _siglip.decode_variant("So400m/14")
+            self.vision_boundary = vision["depth"] - dmpel.VISION_DEPTH
+            width = paligemma_config.width + len(self.router_views) * vision["width"] + self.router_state_dim
+            self.dmpel_lora_router = DmpelRouter(width, self.dmpel_experts, groups=len(dmpel.GROUPS), rngs=rngs)
+            self.dmpel_lora_experts = dmpel.PolicyExperts(
+                vision["width"],
+                paligemma_config,
+                action_expert_config,
+                config.action_dim,
+                self.dmpel_experts,
+                rngs=rngs,
+            )
+            # The Q/V banks are external to the frozen Gemma stacks.
+            paligemma_config = dataclasses.replace(paligemma_config, lora_configs={})
+            action_expert_config = dataclasses.replace(action_expert_config, lora_configs={})
+        elif self.dmpel_experts:
             for gemma_config in (paligemma_config, action_expert_config):
                 gemma_config.lora_configs = {
                     name: dataclasses.replace(lora_config, experts=self.dmpel_experts)
@@ -130,7 +152,7 @@ class Pi0(_model.BaseModel):
         # This attribute gets automatically set by model.train() and model.eval().
         self.deterministic = True
 
-    def dmpel_query(self, observation):
+    def _prompt_query(self, observation):
         if observation.tokenized_prompt is None or observation.tokenized_prompt_mask is None:
             raise ValueError("DMPEL requires tokenized prompts and their masks")
         embeddings = self.PaliGemma.llm(observation.tokenized_prompt, method="embed").astype(jnp.float32)
@@ -138,21 +160,53 @@ class Pi0(_model.BaseModel):
         pooled = jnp.sum(jnp.where(mask, embeddings, 0), axis=1)
         return jax.lax.stop_gradient(pooled / jnp.maximum(jnp.sum(mask, axis=1), 1))
 
-    def _dmpel_coefficients(self, observation):
+    def dmpel_context(self, observation):
+        """Compute adapter-free context and cache the boundary before the routed SigLIP blocks."""
+        parts = [self._prompt_query(observation)]
+        hidden = {}
+        for name in self.router_views:
+            _, features = self.PaliGemma.img(observation.images[name], train=False)
+            pooled = features["encoded"].astype(jnp.float32).mean(axis=1)
+            parts.append(jnp.where(observation.image_masks[name][:, None], pooled, 0))
+            boundary = features["encoder"][f"block{self.vision_boundary - 1:02d}"]["+mlp"]
+            hidden[name] = jax.lax.stop_gradient(boundary)
+        parts.append(observation.state[:, : self.router_state_dim].astype(jnp.float32))
+        return jax.lax.stop_gradient(jnp.concatenate(parts, axis=-1)), hidden
+
+    def dmpel_query(self, observation):
+        if self.dmpel_multimodal:
+            return self.dmpel_context(observation)[0]
+        return self._prompt_query(observation)
+
+    def _route(self, observation, rng=None):
+        if self.dmpel_multimodal:
+            context, hidden = self.dmpel_context(observation)
+            coefficients = self.dmpel_lora_router(context)
+            return None, self.dmpel_lora_experts(coefficients, rng), hidden
         if self.dmpel_experts:
-            return self.dmpel_lora_router(self.dmpel_query(observation))
-        return None
+            return self.dmpel_lora_router(self.dmpel_query(observation)), None, None
+        return None, None, None
+
+    def _project_actions(self, x, adapters):
+        output = self.action_out_proj(x)
+        if adapters is not None:
+            output = output + adapters.action_out.apply(x)
+        return output
 
     @at.typecheck
     def embed_prefix(
-        self, obs: _model.Observation
+        self, obs: _model.Observation, *, adapters=None, hidden=None
     ) -> tuple[at.Float[at.Array, "b s emb"], at.Bool[at.Array, "b s"], at.Bool[at.Array, " s"]]:
         input_mask = []
         ar_mask = []
         tokens = []
         # embed images
-        for name in obs.images:
-            image_tokens, _ = self.PaliGemma.img(obs.images[name], train=False)
+        views = self.router_views if adapters is not None else obs.images
+        for name in views:
+            if adapters is not None:
+                image_tokens = self.PaliGemma.img(hidden[name], adapters.vision, method="routed_tail")
+            else:
+                image_tokens, _ = self.PaliGemma.img(obs.images[name], train=False)
 
             tokens.append(image_tokens)
             input_mask.append(
@@ -179,7 +233,12 @@ class Pi0(_model.BaseModel):
 
     @at.typecheck
     def embed_suffix(
-        self, obs: _model.Observation, noisy_actions: _model.Actions, timestep: at.Float[at.Array, " b"]
+        self,
+        obs: _model.Observation,
+        noisy_actions: _model.Actions,
+        timestep: at.Float[at.Array, " b"],
+        *,
+        adapters=None,
     ) -> tuple[
         at.Float[at.Array, "b s emb"],
         at.Bool[at.Array, "b s"],
@@ -198,6 +257,8 @@ class Pi0(_model.BaseModel):
             ar_mask += [True]
 
         action_tokens = self.action_in_proj(noisy_actions)
+        if adapters is not None:
+            action_tokens = action_tokens + adapters.action_in.apply(noisy_actions)
         # embed timestep using sine-cosine positional encoding with sensitivity in the range [0, 1]
         time_emb = posemb_sincos(timestep, self.action_in_proj.out_features, min_period=4e-3, max_period=4.0)
         if self.pi05:
@@ -241,8 +302,12 @@ class Pi0(_model.BaseModel):
         u_t = noise - actions
 
         # one big forward pass of prefix + suffix at once
-        prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
-        suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(observation, x_t, time)
+        dropout_rng = jax.random.fold_in(rng, 3) if self.dmpel_multimodal and train else None
+        coefficients, adapters, hidden = self._route(observation, dropout_rng)
+        prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation, adapters=adapters, hidden=hidden)
+        suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(
+            observation, x_t, time, adapters=adapters
+        )
         input_mask = jnp.concatenate([prefix_mask, suffix_mask], axis=1)
         ar_mask = jnp.concatenate([prefix_ar_mask, suffix_ar_mask], axis=0)
         attn_mask = make_attn_mask(input_mask, ar_mask)
@@ -252,9 +317,10 @@ class Pi0(_model.BaseModel):
             mask=attn_mask,
             positions=positions,
             adarms_cond=[None, adarms_cond],
-            coefficients=self._dmpel_coefficients(observation),
+            coefficients=coefficients,
+            qv_lora=None if adapters is None else adapters.gemma,
         )
-        v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
+        v_t = self._project_actions(suffix_out[:, -self.action_horizon :], adapters)
 
         return jnp.mean(jnp.square(v_t - u_t), axis=-1)
 
@@ -276,18 +342,22 @@ class Pi0(_model.BaseModel):
             noise = jax.random.normal(rng, (batch_size, self.action_horizon, self.action_dim))
 
         # first fill KV cache with a forward pass of the prefix
-        prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
+        coefficients, adapters, hidden = self._route(observation)
+        prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation, adapters=adapters, hidden=hidden)
         prefix_attn_mask = make_attn_mask(prefix_mask, prefix_ar_mask)
         positions = jnp.cumsum(prefix_mask, axis=1) - 1
-        coefficients = self._dmpel_coefficients(observation)
         _, kv_cache = self.PaliGemma.llm(
-            [prefix_tokens, None], mask=prefix_attn_mask, positions=positions, coefficients=coefficients
+            [prefix_tokens, None],
+            mask=prefix_attn_mask,
+            positions=positions,
+            coefficients=coefficients,
+            qv_lora=None if adapters is None else adapters.gemma,
         )
 
         def step(carry):
             x_t, time = carry
             suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(
-                observation, x_t, jnp.broadcast_to(time, batch_size)
+                observation, x_t, jnp.broadcast_to(time, batch_size), adapters=adapters
             )
             # `suffix_attn_mask` is shape (b, suffix_len, suffix_len) indicating how the suffix tokens can attend to each
             # other
@@ -313,9 +383,10 @@ class Pi0(_model.BaseModel):
                 kv_cache=kv_cache,
                 adarms_cond=[None, adarms_cond],
                 coefficients=coefficients,
+                qv_lora=None if adapters is None else adapters.gemma,
             )
             assert prefix_out is None
-            v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
+            v_t = self._project_actions(suffix_out[:, -self.action_horizon :], adapters)
 
             return x_t + dt * v_t, time + dt
 

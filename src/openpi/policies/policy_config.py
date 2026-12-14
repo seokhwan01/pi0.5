@@ -6,6 +6,7 @@ from typing import Any
 
 import jax.numpy as jnp
 
+import openpi.models.dmpel as dmpel
 import openpi.models.model as _model
 import openpi.policies.policy as _policy
 import openpi.shared.download as download
@@ -84,10 +85,15 @@ def create_trained_policy(
         model = train_config.model.load_pytorch(train_config, weight_path)
         model.paligemma_with_expert.to_bfloat16_for_selected_params("bfloat16")
     else:
-        params = _model.restore_params(checkpoint_dir / "params", dtype=jnp.bfloat16)
         model_config = train_config.model
+        # Keep FP32 router and adapter weights when restoring multimodal checkpoints.
+        dtype = None if getattr(model_config, "dmpel_multimodal", False) else jnp.bfloat16
+        params = _model.restore_params(checkpoint_dir / "params", dtype=dtype)
         if getattr(model_config, "dmpel_experts", 0):
-            experts = params["dmpel_lora_router"]["output"]["bias"].shape[0] // 2
+            if ("dmpel_lora_experts" in params) != model_config.dmpel_multimodal:
+                raise ValueError("DMPEL checkpoint and policy config disagree on multimodal routing")
+            groups = len(dmpel.GROUPS) if model_config.dmpel_multimodal else 2
+            experts = params["dmpel_lora_router"]["output"]["bias"].shape[0] // groups
             model_config = dataclasses.replace(model_config, dmpel_experts=experts)
         model = model_config.load(params)
 

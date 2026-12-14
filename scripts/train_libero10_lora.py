@@ -26,6 +26,7 @@ from openpi.training.libero_er import select_replay_indices_by_percent
 
 CONFIG_NAME = "pi05_libero_seq_lora"
 DMPEL_CONFIG_NAME = "pi05_libero_dmpel"
+MULTIMODAL_CONFIG_NAME = "pi05_libero_dmpel_multimodal"
 ASSET_ID = "physical-intelligence/libero"
 BASE_PARAMS = "gs://openpi-assets/checkpoints/pi05_base/params"
 
@@ -37,7 +38,9 @@ def parse_args():
     parser.add_argument("--base-params", default=BASE_PARAMS, help="JAX params directory for pi05_base.")
     parser.add_argument("--checkpoint-base-dir", type=Path, default=Path("checkpoints"))
     parser.add_argument("--steps-per-task", type=int, default=10_000)
-    parser.add_argument("--batch-size", type=int, help="Training batch size (default: 8 with --dmpel, otherwise 1).")
+    parser.add_argument(
+        "--batch-size", type=int, help="Batch size (default: 16 multimodal DMPEL, 8 legacy DMPEL, 1 otherwise)."
+    )
     replay = parser.add_mutually_exclusive_group()
     replay.add_argument(
         "--replay-2pct",
@@ -59,7 +62,11 @@ def parse_args():
         help="Store a fixed number of samples per prior task; mix current and replay evenly.",
     )
     replay.add_argument("--dmpel", action="store_true", help="Train routed LoRA experts with coefficient replay.")
-    parser.add_argument("--dmpel-replay-steps", type=int, default=100)
+    replay.add_argument(
+        "--dmpel-multimodal", action="store_true", help="Frozen Pi0.5 with four groups of routed LoRA experts."
+    )
+    parser.add_argument("--dmpel-replay-steps", type=int, help="Legacy prompt-only DMPEL steps (default 100).")
+    parser.add_argument("--dmpel-replay-epochs", type=int, help="Multimodal coefficient replay epochs (default 10).")
     parser.add_argument("--fsdp-devices", type=int, default=1)
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--save-interval", type=int, default=1000)
@@ -74,8 +81,20 @@ def parse_args():
     )
     parser.add_argument("--stage", type=int, choices=range(10), help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.dmpel_multimodal:
+        args.dmpel = True
+        if args.dmpel_replay_steps is not None:
+            parser.error("Use --dmpel-replay-epochs with --dmpel-multimodal")
+    elif args.dmpel_replay_epochs is not None:
+        parser.error("--dmpel-replay-epochs requires --dmpel-multimodal")
+    if args.dmpel_replay_epochs is None:
+        args.dmpel_replay_epochs = 10
+    if args.dmpel_replay_steps is None:
+        args.dmpel_replay_steps = 100
+    if args.dmpel_replay_epochs < 0:
+        parser.error("--dmpel-replay-epochs must be nonnegative")
     if args.batch_size is None:
-        args.batch_size = 8 if args.dmpel else 1
+        args.batch_size = 16 if args.dmpel_multimodal else (8 if args.dmpel else 1)
     if args.dmpel_replay_steps < 0:
         parser.error("--dmpel-replay-steps must be nonnegative")
     if args.exp_name in ("", ".", "..") or Path(args.exp_name).name != args.exp_name:
@@ -122,6 +141,8 @@ def checkpoint_is_complete(path, task_ids=None):
 
 
 def config_name(args):
+    if args.dmpel_multimodal:
+        return MULTIMODAL_CONFIG_NAME
     return DMPEL_CONFIG_NAME if args.dmpel else CONFIG_NAME
 
 
@@ -258,6 +279,8 @@ def train_stage(args, plan, run_dir):
             prior=[dmpel_replay_path(run_dir, stage) for stage in range(args.stage)],
             destination=dmpel_replay_path(run_dir, args.stage),
             replay_steps=args.dmpel_replay_steps,
+            replay_epochs=args.dmpel_replay_epochs if args.dmpel_multimodal else None,
+            seed=train_config.seed,
         )
     train.main(
         train_config,
@@ -279,7 +302,9 @@ def run_sequence(args, plan, plan_hash, run_dir):
         "fsdp_devices": args.fsdp_devices,
         "seed": args.seed,
     }
-    if args.dmpel:
+    if args.dmpel_multimodal:
+        signature["dmpel_replay_epochs"] = args.dmpel_replay_epochs
+    elif args.dmpel:
         signature["dmpel_replay_steps"] = args.dmpel_replay_steps
     if per_task_norm:
         signature["normalization"] = norm_mode

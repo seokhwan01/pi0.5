@@ -21,6 +21,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+import openpi.models.dmpel as dmpel
 import openpi.training.sharding as sharding
 
 
@@ -81,11 +82,18 @@ class Encoder1DBlock(nn.Module):
     dtype_mm: str = "float32"
 
     @nn.compact
-    def __call__(self, x, deterministic=True):  # noqa: FBT002
+    def __call__(self, x, deterministic=True, qv_lora=None):  # noqa: FBT002
         out = {}
         x = sharding.activation_sharding_constraint(x)
         y = nn.LayerNorm(dtype=self.dtype_mm)(x)
+        normalized = y
+
+        def routed_attention(query, key, value, *, dtype):
+            query, value = dmpel.add_qv(normalized, query, value, qv_lora)
+            return nn.dot_product_attention(query, key, value, dtype=dtype)
+
         y = out["sa"] = nn.MultiHeadDotProductAttention(
+            attention_fn=nn.dot_product_attention if qv_lora is None else routed_attention,
             num_heads=self.num_heads,
             kernel_init=nn.initializers.xavier_uniform(),
             deterministic=deterministic,
@@ -288,6 +296,27 @@ class _Module(nn.Module):
             x = out["logits"] = head(x)
 
         return x, out
+
+    def routed_tail(self, hidden, qv_lora):
+        """Reuse the frozen prefix and the original scanned weights for the adapted tail."""
+        if not self.scan or self.pool_type != "none" or self.rep_size or not self.num_classes:
+            raise ValueError("DMPEL needs the scanned Pi0.5 SigLIP encoder with a token projection")
+        params = self.variables["params"]
+        transformer = params["Transformer"]
+        tail = jax.tree.map(lambda x: x[-dmpel.VISION_DEPTH :], transformer["encoderblock"])
+        block = Encoder1DBlock(mlp_dim=self.mlp_dim, num_heads=self.num_heads, dtype_mm=self.dtype_mm, parent=None)
+
+        @jax.checkpoint
+        def step(x, inputs):
+            weights, factors = inputs
+            x, _ = block.apply({"params": weights}, x, qv_lora=factors)
+            return x, None
+
+        x, _ = jax.lax.scan(step, hidden, (tail, qv_lora))
+        norm = nn.LayerNorm(dtype=self.dtype_mm, parent=None)
+        x = norm.apply({"params": transformer["encoder_norm"]}, x)
+        head = nn.Dense(self.num_classes, dtype=self.dtype_mm, parent=None)
+        return head.apply({"params": params["head"]}, x)
 
 
 def Module(num_classes=None, *, variant=None, **kw):  # pylint: disable=invalid-name  # noqa: N802

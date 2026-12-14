@@ -33,10 +33,13 @@ class Pi0Config(_model.BaseModelConfig):
     discrete_state_input: bool = None  # type: ignore
 
     dmpel_experts: int = 0
+    dmpel_multimodal: bool = False
 
     pytorch_compile_mode: str | None = "max-autotune"
 
     def __post_init__(self):
+        if self.dmpel_multimodal and not self.dmpel_experts:
+            raise ValueError("Multimodal DMPEL requires at least one expert")
         if self.dmpel_experts < 0:
             raise ValueError("dmpel_experts must be nonnegative")
         if self.dmpel_experts and (
@@ -97,6 +100,9 @@ class Pi0Config(_model.BaseModelConfig):
         """Returns the freeze filter based on the model config."""
         if self.dmpel_experts:
             new_expert = nnx_utils.PathRegex(rf".*lora.*_expert_{self.dmpel_experts - 1}")
+            if self.dmpel_multimodal:
+                router = nnx_utils.PathRegex(r"dmpel_lora_router/.*")
+                return nnx.Not(nnx.Any(router, new_expert))
             return nnx.All(nnx_utils.PathRegex(r"PaliGemma/llm/.*"), nnx.Not(new_expert))
 
         filters = []

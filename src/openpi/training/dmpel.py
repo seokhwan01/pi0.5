@@ -79,28 +79,114 @@ def _fit_router(router, queries, coefficients, steps):
     return best_loss
 
 
-def finish_stage(state, observation, *, prior: list[Path], destination: Path, replay_steps: int):
-    """Record current prompt routing, then consolidate the router on all seen tasks."""
+def _record_epoch(state, data_loader):
+    """Re-encode the unaugmented stage dataset after policy training, before replay."""
+
+    @jax.jit
+    def encode(params, observation):
+        model = nnx.merge(state.model_def, params)
+        query = model.dmpel_query(observation)
+        return query, model.dmpel_lora_router(query)
+
+    queries, coefficients = [], []
+    for observation, valid in data_loader.observation_epoch():
+        query, weights = jax.device_get(encode(state.params, observation))
+        queries.append(query[:valid])
+        coefficients.append(weights[:valid])
+    if not queries:
+        raise ValueError("Cannot record DMPEL coefficients from an empty dataset")
+    return np.concatenate(queries), np.concatenate(coefficients)
+
+
+def _fit_router_epochs(router, queries, targets, *, epochs, batch_size, seed):
+    """Shuffle all context/target pairs each epoch. Restore the lowest-loss epoch."""
+    graph, params = nnx.split(router)
+    optimizer = optax.chain(optax.clip_by_global_norm(100.0), optax.adamw(1e-3, weight_decay=0.01))
+    opt_state = optimizer.init(params)
+    rng = np.random.default_rng(seed)
+    sharding = router.output.bias.value.sharding
+
+    def loss_fn(params, x, y, valid):
+        error = jnp.square(nnx.merge(graph, params)(x) - y).mean(axis=(1, 2))
+        return jnp.sum(jnp.where(valid, error, 0.0)) / jnp.sum(valid)
+
+    @jax.jit
+    def step(params, opt_state, x, y, valid):
+        loss, grads = jax.value_and_grad(loss_fn)(params, x, y, valid)
+        updates, opt_state = optimizer.update(grads, opt_state, params)
+        return optax.apply_updates(params, updates), opt_state, loss
+
+    best, best_loss = params, float("inf")
+    for epoch in range(epochs):
+        order = rng.permutation(len(queries))
+        epoch_loss = 0.0
+        for start in range(0, len(order), batch_size):
+            idx = order[start : start + batch_size]
+            valid = len(idx)
+            if valid < batch_size:
+                idx = np.pad(idx, (0, batch_size - valid), mode="edge")
+            batch = (queries[idx], targets[idx], np.arange(batch_size) < valid)
+            params, opt_state, loss = step(params, opt_state, *jax.device_put(batch, sharding))
+            epoch_loss += loss * valid
+        average = float(epoch_loss) / len(order)
+        if not np.isfinite(average):
+            raise FloatingPointError("Non-finite multimodal DMPEL coefficient replay loss")
+        if average < best_loss:
+            best, best_loss = params, average
+        logging.info("DMPEL replay epoch %d/%d, %d contexts, MSE %.7f", epoch + 1, epochs, len(order), average)
+    nnx.update(router, best)
+
+
+def finish_stage(
+    state,
+    observation,
+    data_loader=None,
+    *,
+    prior: list[Path],
+    destination: Path,
+    replay_steps: int,
+    replay_epochs: int | None = None,
+    seed: int = 0,
+):
+    """Save the stage's original coefficients and consolidate only the router."""
     model = nnx.merge(state.model_def, state.params)
     router = model.dmpel_lora_router
-    # PromptFromTask supplies one prompt per LIBERO stage. Deduplicate identical features in its batch.
-    query = np.unique(np.asarray(jax.device_get(model.dmpel_query(observation))), axis=0)
+    if len(prior) + 1 != router.experts:
+        raise ValueError("Expected one replay file for every prior DMPEL expert")
     router_sharding = router.output.bias.value.sharding
-    coefficients = np.asarray(jax.device_get(router(jax.device_put(query, router_sharding))))
+    if model.dmpel_multimodal:
+        if data_loader is None or replay_epochs is None:
+            raise ValueError("Multimodal DMPEL requires full-dataset replay and an epoch count")
+        query, coefficients = _record_epoch(state, data_loader)
+        logging.info("Recorded %d DMPEL observation contexts", len(query))
+    else:
+        # The legacy router only depends on the prompt, shared by all samples of this task.
+        query = np.unique(np.asarray(jax.device_get(model.dmpel_query(observation))), axis=0)
+        coefficients = np.asarray(jax.device_get(router(jax.device_put(query, router_sharding))))
     all_queries, all_coefficients = [query], [coefficients]
     for expert_count, path in enumerate(prior, 1):
         with np.load(path, allow_pickle=False) as record:
             old_query, old_coefficients = record["query"], record["coefficients"]
         if (
             old_query.ndim != 2
+            or not len(old_query)
             or old_query.shape[1:] != query.shape[1:]
-            or (old_coefficients.shape != (len(old_query), 2, expert_count))
+            or old_coefficients.shape != (len(old_query), router.groups, expert_count)
         ):
             raise ValueError(f"Invalid DMPEL replay data in {path}")
         all_queries.append(old_query)
         all_coefficients.append(np.pad(old_coefficients, ((0, 0), (0, 0), (0, router.experts - expert_count))))
 
-    if prior and replay_steps:
+    if prior and model.dmpel_multimodal and replay_epochs:
+        _fit_router_epochs(
+            router,
+            np.concatenate(all_queries),
+            np.concatenate(all_coefficients),
+            epochs=replay_epochs,
+            batch_size=observation.state.shape[0],
+            seed=seed,
+        )
+    elif prior and not model.dmpel_multimodal and replay_steps:
         loss = _fit_router(
             router,
             jax.device_put(np.concatenate(all_queries), router_sharding),

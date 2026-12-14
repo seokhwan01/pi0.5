@@ -586,6 +586,19 @@ class TorchDataLoader:
     def torch_loader(self) -> torch.utils.data.DataLoader:
         return self._data_loader
 
+    def observation_epoch(self):
+        """Visit every transformed sample once, including a padded final JAX batch."""
+        loader = self._data_loader
+        size = loader.batch_size
+        if self._sharding is None or size is None:
+            raise ValueError("Observation replay requires a standard JAX training loader")
+        for start in range(0, len(loader.dataset), size):
+            items = [loader.dataset[i] for i in range(start, min(start + size, len(loader.dataset)))]
+            valid = len(items)
+            batch = _collate_fn(items + [items[-1]] * (size - valid))
+            obs = _model.Observation.from_dict(batch)
+            yield jax.tree.map(lambda x: jax.make_array_from_process_local_data(self._sharding, x), obs), valid
+
     def __iter__(self):
         num_items = 0
         while True:
@@ -671,6 +684,11 @@ class DataLoaderImpl(DataLoader):
 
     def data_config(self) -> _config.DataConfig:
         return self._data_config
+
+    def observation_epoch(self):
+        if not isinstance(self._data_loader, TorchDataLoader):
+            raise ValueError("Observation replay requires a map-style dataset")
+        return self._data_loader.observation_epoch()
 
     def __iter__(self):
         for batch in self._data_loader:

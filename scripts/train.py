@@ -231,7 +231,9 @@ def main(
     *,
     metrics_path: Path | None = None,
     replay_indices: np.ndarray | None = None,
-    before_final_checkpoint: Callable[[training_utils.TrainState, _model.Observation], training_utils.TrainState]
+    before_final_checkpoint: Callable[
+        [training_utils.TrainState, _model.Observation, _data_loader.DataLoader], training_utils.TrainState
+    ]
     | None = None,
 ):
     init_logging()
@@ -325,7 +327,7 @@ def main(
 
         if step == config.num_train_steps - 1 and before_final_checkpoint is not None:
             with sharding.set_mesh(mesh):
-                train_state = before_final_checkpoint(train_state, stage_observation)
+                train_state = before_final_checkpoint(train_state, stage_observation, data_loader)
 
         if (step % config.save_interval == 0 and step > start_step) or step == config.num_train_steps - 1:
             _checkpoints.save_state(checkpoint_manager, train_state, data_loader, step)
