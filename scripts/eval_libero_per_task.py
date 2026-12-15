@@ -34,7 +34,13 @@ def parse_args():
     parser.add_argument("--startup-timeout", default=300, type=int, help="Seconds to wait for each policy server")
     parser.add_argument("--idle-timeout", default=600, type=int, help="Seconds without rollout log output")
     parser.add_argument("--save-videos", action="store_true")
+    parser.add_argument("--live-preview", action="store_true", help="Show both cameras on the local desktop")
+    parser.add_argument(
+        "--router-trace", action="store_true", help="Save DMPEL routing CSVs and show weights with --live-preview"
+    )
     args = parser.parse_args()
+    if args.router_trace and args.policy_config not in ("pi05_libero_dmpel_multimodal", "pi05_libero_dmpel"):
+        parser.error("--router-trace requires a DMPEL --policy-config")
     if (
         not 1 <= args.port <= 65535
         or args.gpu < 0
@@ -152,6 +158,7 @@ def remote_server_command(args, task_id):
             args.checkpoint,
             "--policy.norm-task-id",
             str(task_id),
+            *(["--policy.router-trace"] if args.router_trace else []),
         ]
     )
     # Hold the remote server while this SSH channel's stdin is open. EOF cleans up the exact child we started.
@@ -197,6 +204,10 @@ def evaluate_task(args, ssh, task_id, path):
         "--args.results-path",
         str(path),
     ]
+    if args.live_preview:
+        client_command.append("--args.live-preview")
+    if args.router_trace:
+        client_command.extend(["--args.router-trace-dir", str(path.parent / "router")])
     if args.save_videos:
         client_command.extend(["--args.video-out-path", str(path.with_name(f"videos_{task_id:02d}"))])
     else:
@@ -258,6 +269,9 @@ def run(args):
                 "save_videos": args.save_videos,
                 "normalization": "evaluation_task",
             }
+            if args.router_trace:
+                manifest["router_trace"] = True
+                print(f"DMPEL routing CSVs: {work_dir / 'router'}", flush=True)
             manifest_path = work_dir / "run.json"
             if manifest_path.is_file():
                 if json.loads(manifest_path.read_text()) != manifest:

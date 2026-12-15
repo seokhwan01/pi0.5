@@ -33,6 +33,7 @@ class Policy(BasePolicy):
         metadata: dict[str, Any] | None = None,
         pytorch_device: str = "cpu",
         is_pytorch: bool = False,
+        router_trace: bool = False,
     ):
         """Initialize the Policy.
 
@@ -46,12 +47,16 @@ class Policy(BasePolicy):
             pytorch_device: Device to use for PyTorch models (e.g., "cpu", "cuda:0").
                           Only relevant when is_pytorch=True.
             is_pytorch: Whether the model is a PyTorch model. If False, assumes JAX model.
+            router_trace: Include DMPEL coefficients from the same inference pass.
         """
         self._model = model
         self._input_transform = _transforms.compose(transforms)
         self._output_transform = _transforms.compose(output_transforms)
         self._sample_kwargs = sample_kwargs or {}
         self._metadata = metadata or {}
+        self._router_trace = router_trace
+        if router_trace and (is_pytorch or not getattr(model, "dmpel_experts", 0)):
+            raise ValueError("Router tracing requires a JAX DMPEL policy")
         self._is_pytorch_model = is_pytorch
         self._pytorch_device = pytorch_device
 
@@ -61,7 +66,8 @@ class Policy(BasePolicy):
             self._sample_actions = model.sample_actions
         else:
             # JAX model setup
-            self._sample_actions = nnx_utils.module_jit(model.sample_actions)
+            sample = model.sample_actions_with_router if router_trace else model.sample_actions
+            self._sample_actions = nnx_utils.module_jit(sample)
             self._rng = rng or jax.random.key(0)
 
     @override
@@ -89,10 +95,10 @@ class Policy(BasePolicy):
 
         observation = _model.Observation.from_dict(inputs)
         start_time = time.monotonic()
-        outputs = {
-            "state": inputs["state"],
-            "actions": self._sample_actions(sample_rng_or_pytorch_device, observation, **sample_kwargs),
-        }
+        actions = self._sample_actions(sample_rng_or_pytorch_device, observation, **sample_kwargs)
+        if self._router_trace:
+            actions, coefficients = actions
+        outputs = {"state": inputs["state"], "actions": actions}
         model_time = time.monotonic() - start_time
         if self._is_pytorch_model:
             outputs = jax.tree.map(lambda x: np.asarray(x[0, ...].detach().cpu()), outputs)
@@ -100,6 +106,9 @@ class Policy(BasePolicy):
             outputs = jax.tree.map(lambda x: np.asarray(x[0, ...]), outputs)
 
         outputs = self._output_transform(outputs)
+        # Output transforms may drop extra keys or unnormalize them as actions.
+        if self._router_trace:
+            outputs["router_coefficients"] = np.asarray(coefficients[0], dtype=np.float32)
         outputs["policy_timing"] = {
             "infer_ms": model_time * 1000,
         }

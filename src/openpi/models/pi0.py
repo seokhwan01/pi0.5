@@ -103,22 +103,20 @@ class Pi0(_model.BaseModel):
             self.dmpel_lora_router = DmpelRouter(width, self.dmpel_experts, groups=len(dmpel.GROUPS), rngs=rngs)
             self.dmpel_lora_experts = dmpel.PolicyExperts(
                 vision["width"],
-                paligemma_config,
                 action_expert_config,
                 config.action_dim,
                 self.dmpel_experts,
                 rngs=rngs,
             )
-            # The Q/V banks are external to the frozen Gemma stacks.
-            paligemma_config = dataclasses.replace(paligemma_config, lora_configs={})
-            action_expert_config = dataclasses.replace(action_expert_config, lora_configs={})
         elif self.dmpel_experts:
+            self.dmpel_lora_router = DmpelRouter(paligemma_config.width, self.dmpel_experts, rngs=rngs)
+        if self.dmpel_experts:
+            # Keep the same Q/K/V/O and gate/up/down targets and ranks as SeqLoRA ER.
             for gemma_config in (paligemma_config, action_expert_config):
                 gemma_config.lora_configs = {
                     name: dataclasses.replace(lora_config, experts=self.dmpel_experts)
                     for name, lora_config in gemma_config.lora_configs.items()
                 }
-            self.dmpel_lora_router = DmpelRouter(paligemma_config.width, self.dmpel_experts, rngs=rngs)
         # TODO: rewrite gemma in NNX. For now, use bridge.
         llm = nnx_bridge.ToNNX(
             _gemma.Module(
@@ -182,7 +180,7 @@ class Pi0(_model.BaseModel):
         if self.dmpel_multimodal:
             context, hidden = self.dmpel_context(observation)
             coefficients = self.dmpel_lora_router(context)
-            return None, self.dmpel_lora_experts(coefficients, rng), hidden
+            return coefficients, self.dmpel_lora_experts(coefficients, rng), hidden
         if self.dmpel_experts:
             return self.dmpel_lora_router(self.dmpel_query(observation)), None, None
         return None, None, None
@@ -317,8 +315,7 @@ class Pi0(_model.BaseModel):
             mask=attn_mask,
             positions=positions,
             adarms_cond=[None, adarms_cond],
-            coefficients=coefficients,
-            qv_lora=None if adapters is None else adapters.gemma,
+            coefficients=coefficients if adapters is None else adapters.gemma_coefficients,
         )
         v_t = self._project_actions(suffix_out[:, -self.action_horizon :], adapters)
 
@@ -333,6 +330,11 @@ class Pi0(_model.BaseModel):
         num_steps: int | at.Int[at.Array, ""] = 10,
         noise: at.Float[at.Array, "b ah ad"] | None = None,
     ) -> _model.Actions:
+        actions, _ = self.sample_actions_with_router(rng, observation, num_steps=num_steps, noise=noise)
+        return actions
+
+    def sample_actions_with_router(self, rng, observation, *, num_steps=10, noise=None):
+        """Return the actions and the post-top-k coefficients used for this entire chunk."""
         observation = _model.preprocess_observation(None, observation, train=False)
         # note that we use the convention more common in diffusion literature, where t=1 is noise and t=0 is the target
         # distribution. yes, this is the opposite of the pi0 paper, and I'm sorry.
@@ -350,8 +352,7 @@ class Pi0(_model.BaseModel):
             [prefix_tokens, None],
             mask=prefix_attn_mask,
             positions=positions,
-            coefficients=coefficients,
-            qv_lora=None if adapters is None else adapters.gemma,
+            coefficients=coefficients if adapters is None else adapters.gemma_coefficients,
         )
 
         def step(carry):
@@ -382,8 +383,7 @@ class Pi0(_model.BaseModel):
                 positions=positions,
                 kv_cache=kv_cache,
                 adarms_cond=[None, adarms_cond],
-                coefficients=coefficients,
-                qv_lora=None if adapters is None else adapters.gemma,
+                coefficients=coefficients if adapters is None else adapters.gemma_coefficients,
             )
             assert prefix_out is None
             v_t = self._project_actions(suffix_out[:, -self.action_horizon :], adapters)
@@ -396,4 +396,4 @@ class Pi0(_model.BaseModel):
             return time >= -dt / 2
 
         x_0, _ = jax.lax.while_loop(cond, step, (noise, 1.0))
-        return x_0
+        return x_0, coefficients

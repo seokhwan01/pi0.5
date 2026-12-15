@@ -32,6 +32,8 @@ class Checkpoint:
     norm_task_id: int | None = None
     # LIBERO suite task ID of the training stage whose stats should be used for all requests.
     stage_norm_task_id: int | None = None
+    # Include DMPEL router weights in each action response.
+    router_trace: bool = False
 
 
 @dataclasses.dataclass
@@ -99,6 +101,7 @@ def create_policy(args: Args) -> _policy.Policy:
                 default_prompt=args.default_prompt,
                 norm_task_id=args.policy.norm_task_id,
                 stage_norm_task_id=args.policy.stage_norm_task_id,
+                router_trace=args.policy.router_trace,
             )
         case Default():
             return create_default_policy(args.env, default_prompt=args.default_prompt)

@@ -1,4 +1,4 @@
-"""Progressive Q/V and action projection adapters for the frozen Pi0.5 policy."""
+"""SigLIP and projection experts plus layer-wise routing for the two Gemma stacks."""
 
 from typing import NamedTuple
 
@@ -14,7 +14,7 @@ GROUPS = ("vision", "language", "action", "projection")
 
 
 class Factors(NamedTuple):
-    # Leading layer axis is consumed by the SigLIP/Gemma scans.
+    # Leading layer axis is consumed by the SigLIP scan.
     a: jax.Array
     b: jax.Array
     coefficients: jax.Array
@@ -75,30 +75,19 @@ class QVBank(nnx.Module):
 
 class Adapters(NamedTuple):
     vision: tuple
-    gemma: tuple
+    gemma_coefficients: jax.Array
     action_in: Factors
     action_out: Factors
 
 
 class PolicyExperts(nnx.Module):
-    def __init__(self, vision_width, language, action, action_dim, experts, *, rngs):
+    def __init__(self, vision_width, action, action_dim, experts, *, rngs):
         self.vision = QVBank(
             VISION_DEPTH, vision_width, vision_width, vision_width, VISION_RANK, experts, rngs=rngs, alpha=16
         )
 
-        def gemma_bank(config):
-            return QVBank(
-                config.depth,
-                config.width,
-                config.num_heads * config.head_dim,
-                config.num_kv_heads * config.head_dim,
-                config.lora_configs["attn"].rank,
-                experts,
-                rngs=rngs,
-            )
-
-        self.language = gemma_bank(language)
-        self.action = gemma_bank(action)
+        # Both Gemma stacks use their native attention and FFN LoRA parameters.
+        self.gemma_depth = action.depth
         self.action_in = ExpertBank(1, action_dim, action.width, PROJECTION_RANK, experts, rngs=rngs)
         self.action_out = ExpertBank(1, action.width, action_dim, PROJECTION_RANK, experts, rngs=rngs)
 
@@ -112,7 +101,10 @@ class PolicyExperts(nnx.Module):
 
         return Adapters(
             self.vision(vision, keys[0]),
-            (self.language(language, keys[1]), self.action(action, keys[2])),
+            jnp.stack(
+                [_weights(language, self.gemma_depth, keys[1]), _weights(action, self.gemma_depth, keys[2])],
+                axis=2,
+            ),
             single_layer(self.action_in, keys[3]),
             single_layer(self.action_out, keys[4]),
         )

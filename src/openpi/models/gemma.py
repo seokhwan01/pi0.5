@@ -34,7 +34,6 @@ import flax.linen as nn
 import jax
 import jax.numpy as jnp
 
-import openpi.models.dmpel as dmpel
 import openpi.models.lora as lora
 import openpi.shared.array_typing as at
 import openpi.training.sharding as sharding
@@ -162,7 +161,7 @@ class Attention(nn.Module):
     configs: Sequence[Config]
 
     @nn.compact
-    def __call__(self, xs, positions, attn_mask, kv_cache, coefficients, qv_lora=None):
+    def __call__(self, xs, positions, attn_mask, kv_cache, coefficients):
         # all experts must share the same head dim, num heads, and num kv heads for self-attention to work
         assert all(config.head_dim == self.configs[0].head_dim for config in self.configs)
         assert all(config.num_heads == self.configs[0].num_heads for config in self.configs)
@@ -199,11 +198,6 @@ class Attention(nn.Module):
                 )
                 k, v = kv_einsum("BSD,2KDH->2BSKH", x, weights)
                 qkvs.append((q, k, v))
-
-            if qv_lora is not None:
-                q, k, v = qkvs[-1]
-                q, v = dmpel.add_qv(x, q, v, qv_lora[i])
-                qkvs[-1] = (q, k, v)
 
         q, k, v = (jnp.concatenate(y, axis=1) for y in zip(*qkvs, strict=True))
 
@@ -298,7 +292,7 @@ class Block(nn.Module):
     dropout_bdims: tuple[int, ...] = ()
 
     @nn.compact
-    def __call__(self, xs, kv_cache, positions, attn_mask, adarms_cond, deterministic, coefficients, qv_lora):
+    def __call__(self, xs, kv_cache, positions, attn_mask, adarms_cond, deterministic, coefficients):
         xs = sharding.activation_sharding_constraint(xs)
         drop = nn.Dropout(self.dropout, self.dropout_bdims) if self.dropout else lambda x, _: x
 
@@ -313,7 +307,7 @@ class Block(nn.Module):
             gates.append(gate if x is not None else None)
 
         pre_attn = sharding.activation_sharding_constraint(pre_attn)
-        post_attn, kv_cache = attn(pre_attn, positions, attn_mask, kv_cache, coefficients, qv_lora)
+        post_attn, kv_cache = attn(pre_attn, positions, attn_mask, kv_cache, coefficients)
         post_attn = jax.tree.map(lambda x: drop(x, deterministic), post_attn)
         post_attn = sharding.activation_sharding_constraint(post_attn)
         xs = [_gated_residual(x, y, gate) for x, y, gate in zip(xs, post_attn, gates, strict=True)]
@@ -380,8 +374,7 @@ class Module(nn.Module):
                 nn.broadcast,
                 nn.broadcast,
                 nn.broadcast,
-                nn.broadcast,  # coefficients
-                0,  # per-layer multimodal DMPEL Q/V experts
+                0,  # per-layer DMPEL coefficients, shared across attention and FFN
             ),
             length=self.configs[0].depth,
         )(
@@ -406,17 +399,17 @@ class Module(nn.Module):
         *,
         kv_cache: KVCache | None = None,
         deterministic: bool = True,
-        coefficients: at.Float[at.Array, "b _g _e"] | None = None,
-        qv_lora=None,
+        coefficients: at.Float[at.Array, "b _g _e"] | at.Float[at.Array, "_l b _g _e"] | None = None,
     ) -> tuple[Sequence[at.Float[at.Array, "b _t _d"] | None], KVCache]:
         embedded = jax.tree.map(lambda e: e.astype(self.embed_dtype), embedded)
         mask = jnp.asarray(mask)[:, None, :, :]
         if adarms_cond is None:
             adarms_cond = [None] * len(self.configs)
 
-        embedded, kv_cache = self.layers(
-            embedded, kv_cache, positions, mask, adarms_cond, deterministic, coefficients, qv_lora
-        )
+        # The prompt-only router and initialization provide a single set for all layers.
+        if coefficients is not None and coefficients.ndim == 3:
+            coefficients = jnp.broadcast_to(coefficients, (self.configs[0].depth, *coefficients.shape))
+        embedded, kv_cache = self.layers(embedded, kv_cache, positions, mask, adarms_cond, deterministic, coefficients)
 
         assert all(e.dtype == jnp.dtype(self.embed_dtype) for e in embedded if e is not None)
 

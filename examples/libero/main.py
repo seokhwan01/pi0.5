@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import collections
+import concurrent.futures
 import contextlib
 import dataclasses
 import json
@@ -9,6 +10,7 @@ import math
 import os
 import pathlib
 import sys
+import time
 
 import imageio
 from libero.libero import benchmark
@@ -19,6 +21,11 @@ from openpi_client import image_tools
 from openpi_client import websocket_client_policy as _websocket_client_policy
 import tqdm
 import tyro
+
+if __package__:
+    from .router_trace import RouterTrace
+else:
+    from router_trace import RouterTrace
 
 LIBERO_DUMMY_ACTION = [0.0] * 6 + [-1.0]
 LIBERO_ENV_RESOLUTION = 256  # resolution used to render training data
@@ -51,6 +58,7 @@ class Args:
     video_out_path: str = "data/libero/videos"  # Path to save videos
     save_videos: bool = True  # Disable for large batches of continual-learning rollouts
     live_preview: bool = False  # Show the base and wrist cameras in a desktop window
+    router_trace_dir: str | None = None  # Write DMPEL CSVs and show the router panel during live preview
 
     seed: int = 7  # Random Seed (for reproducibility)
 
@@ -64,7 +72,7 @@ def _live_preview():
 
     title = "LIBERO live preview   (Q or Esc to hide)"
     cv2.namedWindow(title, cv2.WINDOW_NORMAL)
-    cv2.resizeWindow(title, 896, 448)
+    window_size = None
     visible = True
 
     def close():
@@ -74,11 +82,9 @@ def _live_preview():
             with contextlib.suppress(cv2.error):
                 cv2.destroyWindow(title)
 
-    def show(base_image, wrist_image):
+    def poll():
         if not visible:
             return
-        image = np.concatenate((base_image, wrist_image), axis=1)
-        cv2.imshow(title, cv2.cvtColor(image, cv2.COLOR_RGB2BGR))
         key = cv2.waitKey(1) & 0xFF
         if key in (ord("q"), ord("Q"), 27):
             close()
@@ -89,19 +95,52 @@ def _live_preview():
         except cv2.error:
             close()
 
+    def show(base_image, wrist_image, panel=None):
+        nonlocal window_size
+        if not visible:
+            return
+        if panel is None:
+            image = np.concatenate((base_image, wrist_image), axis=1)
+            size = (896, 448)
+        else:
+            side = panel.shape[0] // 2
+            cameras = np.vstack([cv2.resize(view, (side, side)) for view in (base_image, wrist_image)])
+            image = np.hstack([cameras, panel])
+            size = (image.shape[1], image.shape[0])
+        if window_size != size:
+            cv2.resizeWindow(title, *size)
+            window_size = size
+        cv2.imshow(title, cv2.cvtColor(image, cv2.COLOR_RGB2BGR))
+        poll()
+
     try:
-        yield show
+        yield show, poll
     finally:
         close()
 
 
 def eval_libero(args: Args) -> None:
-    preview_context = _live_preview() if args.live_preview else contextlib.nullcontext()
-    with preview_context as preview:
-        _eval_libero(args, preview)
+    if args.live_preview:
+        with _live_preview() as (show, poll), concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+            _eval_libero(args, preview=show, poll_preview=poll, executor=executor)
+    else:
+        _eval_libero(args)
 
 
-def _eval_libero(args: Args, preview) -> None:
+def _infer_with_preview(executor, infer, observation, poll_preview):
+    pending = executor.submit(infer, observation)
+    start = time.monotonic()
+    next_update = start + 15
+    while not concurrent.futures.wait((pending,), timeout=0.05).done:
+        poll_preview()
+        now = time.monotonic()
+        if now >= next_update:
+            logging.info("Waiting for policy inference (%.0fs elapsed)", now - start)
+            next_update = now + 15
+    return pending.result()
+
+
+def _eval_libero(args: Args, *, preview=None, poll_preview=None, executor=None) -> None:
     # Set random seed
     np.random.seed(args.seed)
 
@@ -142,9 +181,11 @@ def _eval_libero(args: Args, preview) -> None:
     # Start evaluation
     total_episodes, total_successes = 0, 0
     task_results = []
+    first_request = True
     for task_id in tqdm.tqdm(task_ids):
         # Get task
         task = task_suite.get_task(task_id)
+        trace = RouterTrace(args.router_trace_dir, server_metadata, task_id) if args.router_trace_dir else None
 
         # Get default LIBERO initial states
         initial_states = task_suite.get_task_init_states(task_id)
@@ -170,6 +211,7 @@ def _eval_libero(args: Args, preview) -> None:
             t = 0
             done = False
             replay_images = []
+            panel = trace.panel(episode_idx) if trace is not None and preview is not None else None
 
             logging.info(f"Starting episode {task_episodes + 1}...")
             while t < max_steps + args.num_steps_wait:
@@ -194,8 +236,8 @@ def _eval_libero(args: Args, preview) -> None:
 
                     if args.save_videos:
                         replay_images.append(img)
-                    if preview is not None:
-                        preview(img, wrist_img)
+                    if preview is not None and (trace is None or action_plan or not trace.samples):
+                        preview(img, wrist_img, panel)
 
                     if not action_plan:
                         # Finished executing previous action chunk -- compute new chunk
@@ -214,7 +256,22 @@ def _eval_libero(args: Args, preview) -> None:
                         }
 
                         # Query model to get action
-                        action_chunk = client.infer(element)["actions"]
+                        if first_request:
+                            logging.info("Sending first policy request")
+                            start = time.monotonic()
+                        if executor is None:
+                            result = client.infer(element)
+                        else:
+                            result = _infer_with_preview(executor, client.infer, element, poll_preview)
+                        if first_request:
+                            logging.info("First policy response received in %.1fs", time.monotonic() - start)
+                            first_request = False
+                        if trace is not None:
+                            trace.record(result, t - args.num_steps_wait)
+                            if preview is not None:
+                                panel = trace.panel(episode_idx)
+                                preview(img, wrist_img, panel)
+                        action_chunk = result["actions"]
                         assert len(action_chunk) >= args.replan_steps, (
                             f"We want to replan every {args.replan_steps} steps, but policy only predicts {len(action_chunk)} steps."
                         )
@@ -231,13 +288,16 @@ def _eval_libero(args: Args, preview) -> None:
                     t += 1
 
                 except Exception as e:
-                    if args.results_path is not None:
+                    if args.results_path is not None or trace is not None:
                         raise RuntimeError(f"Rollout aborted at task {task_id}, episode {episode_idx}") from e
                     logging.error(f"Caught exception: {e}")
                     break
 
             task_episodes += 1
             total_episodes += 1
+
+            if trace is not None:
+                trace.finish_episode(episode_idx, done)
 
             # Save a replay video of the episode
             suffix = "success" if done else "failure"

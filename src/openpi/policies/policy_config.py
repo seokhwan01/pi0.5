@@ -1,4 +1,5 @@
 import dataclasses
+import json
 import logging
 import os
 import pathlib
@@ -26,6 +27,7 @@ def create_trained_policy(
     norm_stats: dict[str, transforms.NormStats] | None = None,
     norm_task_id: int | None = None,
     stage_norm_task_id: int | None = None,
+    router_trace: bool = False,
     pytorch_device: str | None = None,
 ) -> _policy.Policy:
     """Create a policy from a trained checkpoint.
@@ -42,6 +44,7 @@ def create_trained_policy(
             from the checkpoint directory.
         norm_task_id: LIBERO suite task ID for checkpoints with task-specific normalization.
         stage_norm_task_id: Use this training-stage task's stats for all requests, even on other tasks.
+        router_trace: Return DMPEL routing and the expert order in the checkpoint completion record.
         pytorch_device: Device to use for PyTorch models (e.g., "cpu", "cuda", "cuda:0").
                       If None and is_pytorch=True, will use "cuda" if available, otherwise "cpu".
 
@@ -80,6 +83,9 @@ def create_trained_policy(
     weight_path = os.path.join(checkpoint_dir, "model.safetensors")
     is_pytorch = os.path.exists(weight_path)
 
+    if router_trace and (is_pytorch or not getattr(train_config.model, "dmpel_experts", 0)):
+        raise ValueError("--policy.router-trace requires a JAX DMPEL checkpoint")
+
     logging.info("Loading model...")
     if is_pytorch:
         model = train_config.model.load_pytorch(train_config, weight_path)
@@ -92,6 +98,10 @@ def create_trained_policy(
         if getattr(model_config, "dmpel_experts", 0):
             if ("dmpel_lora_experts" in params) != model_config.dmpel_multimodal:
                 raise ValueError("DMPEL checkpoint and policy config disagree on multimodal routing")
+            if model_config.dmpel_multimodal and "language" in params["dmpel_lora_experts"]:
+                raise ValueError(
+                    "This checkpoint uses retired Q/V-only Gemma experts. Use an attention + FFN checkpoint."
+                )
             groups = len(dmpel.GROUPS) if model_config.dmpel_multimodal else 2
             experts = params["dmpel_lora_router"]["output"]["bias"].shape[0] // groups
             model_config = dataclasses.replace(model_config, dmpel_experts=experts)
@@ -107,6 +117,13 @@ def create_trained_policy(
             pytorch_device = "cpu"
 
     metadata = train_config.policy_metadata
+    if router_trace:
+        marker = json.loads((checkpoint_dir.parent / "completed.json").read_text())
+        task_ids = marker["seen_suite_task_ids"]
+        if len(task_ids) != model.dmpel_experts or marker["checkpoint_step"] != int(checkpoint_dir.name):
+            raise ValueError("DMPEL checkpoint and completed.json disagree on the expert count or checkpoint step")
+        groups = dmpel.GROUPS if model.dmpel_multimodal else ("language", "action")
+        metadata = {**(metadata or {}), "router_groups": list(groups), "expert_task_ids": task_ids}
     if norm_task_id is not None:
         metadata = {**(metadata or {}), "norm_task_id": norm_task_id}
     elif stage_norm_task_id is not None:
@@ -133,5 +150,6 @@ def create_trained_policy(
         sample_kwargs=sample_kwargs,
         metadata=metadata,
         is_pytorch=is_pytorch,
+        router_trace=router_trace,
         pytorch_device=pytorch_device if is_pytorch else None,
     )

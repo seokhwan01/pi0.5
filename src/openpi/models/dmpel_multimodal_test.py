@@ -4,6 +4,7 @@ import flax.nnx as nnx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from openpi_client import msgpack_numpy
 import pytest
 
 from openpi.models import dmpel
@@ -11,6 +12,7 @@ from openpi.models import gemma
 from openpi.models import lora
 from openpi.models import pi0
 from openpi.models import siglip
+from openpi.policies import policy
 from openpi.training import config
 from openpi.training import data_loader
 from openpi.training import dmpel as replay
@@ -71,7 +73,14 @@ def test_frozen_context_and_routed_tail(tiny_config):
     np.testing.assert_array_equal(model.dmpel_query(masked)[:, 16:24], 0)
 
     route = model.dmpel_lora_router(query)
-    factors = model.dmpel_lora_experts(route).vision
+    adapters = model.dmpel_lora_experts(route)
+    factors = adapters.vision
+    np.testing.assert_array_equal(adapters.gemma_coefficients, jnp.stack([route[:, 1:3]] * 2))
+    dropped = model.dmpel_lora_experts(route, jax.random.key(8)).gemma_coefficients
+    assert dropped.shape == (2, 2, 2, 2)
+    np.testing.assert_allclose(
+        jnp.where(dropped > 0, dropped * 0.85, adapters.gemma_coefficients), adapters.gemma_coefficients, atol=1e-6
+    )
     assert factors[0].a.shape == (14, 2, 8, 8)
     image = model.PaliGemma.img
     base, features = image(obs.images["base_0_rgb"])
@@ -100,11 +109,13 @@ def test_multimodal_gradients_and_sampling(tiny_config):
     for path, p in nnx.state(model, trainable).flat_state().items():
         if path[0] == "dmpel_lora_router":
             continue
-        assert path[0] == "dmpel_lora_experts"
+        assert path[0] in ("dmpel_lora_experts", "PaliGemma")
         assert path[-1].endswith("_expert_1")
-        if path[-1] == "lora_a_expert_1":
-            old = state.flat_state()[(*path[:-1], "lora_a_expert_0")].value
-            np.testing.assert_allclose((old * p.value).sum((1, 2)), 0, atol=1e-5)
+        if path[-1].endswith("lora_a_expert_1"):
+            old = state.flat_state()[(*path[:-1], path[-1][:-1] + "0")].value
+            packed = path[-1].startswith("gating_einsum") or path[-2].startswith("kv_einsum")
+            axes = tuple(range(2 if packed else 1, p.value.ndim))
+            np.testing.assert_allclose((old * p.value).sum(axes), 0, atol=1e-5)
         else:
             np.testing.assert_array_equal(p.value, 0)
 
@@ -126,7 +137,7 @@ def test_multimodal_gradients_and_sampling(tiny_config):
     assert sampled.shape == actions.shape
     assert np.isfinite(sampled).all()
     for path, p in grads.flat_state().items():
-        if path[-1] == "lora_b_expert_1":
+        if path[-1].endswith("lora_b_expert_1"):
             assert jnp.isfinite(p.value).all(), path
             assert jnp.any(p.value != 0), path
 
@@ -199,15 +210,46 @@ def test_config_isolation_and_real_pi05_shapes():
     cfg = dataclasses.replace(multimodal.model, dmpel_experts=4)
     model = nnx.eval_shape(cfg.create, jax.random.key(0))
     params = nnx.state(model, nnx.All(nnx.Param, nnx.Not(cfg.get_freeze_filter())))
-    assert set(params) == {"dmpel_lora_router", "dmpel_lora_experts"}
+    assert set(params) == {"dmpel_lora_router", "dmpel_lora_experts", "PaliGemma"}
     assert params["dmpel_lora_router"]["input"]["kernel"].value.shape == (4360, 256)
     assert params["dmpel_lora_router"]["output"]["bias"].value.shape == (16,)
     experts = params["dmpel_lora_experts"]
-    for bank, layers, rank in (("vision", 14, 8), ("language", 18, 16), ("action", 18, 32)):
-        assert set(experts[bank]) == {"query", "value"}
-        for projection in ("query", "value"):
-            factors = experts[bank][projection]
-            assert set(factors) == {"lora_a_expert_3", "lora_b_expert_3"}
-            assert factors["lora_a_expert_3"].value.shape[::2] == (layers, rank)
+    assert set(experts) == {"vision", "action_in", "action_out"}
+    for projection in ("query", "value"):
+        factors = experts["vision"][projection]
+        assert set(factors) == {"lora_a_expert_3", "lora_b_expert_3"}
+        assert factors["lora_a_expert_3"].value.shape[::2] == (14, 8)
+
+    # Compare every trainable Gemma parameter to the actual ER baseline, including packed K/V and gate/up.
+    base = nnx.eval_shape(seq.model.create, jax.random.key(1))
+    er_llm = nnx.state(base, seq.trainable_filter)["PaliGemma"]["llm"]
+    expected = {path: param.value.shape for path, param in er_llm.flat_state().items()}
+    actual = {}
+    for path, param in params["PaliGemma"]["llm"].flat_state().items():
+        assert path[-1].endswith("_expert_3")
+        actual[(*path[:-1], path[-1].removesuffix("_expert_3"))] = param.value.shape
+    assert actual == expected
+    assert len(actual) == 20
     assert experts["action_in"]["lora_a_expert_3"].value.shape == (1, 32, 16)
     assert experts["action_out"]["lora_b_expert_3"].value.shape == (1, 16, 32)
+
+
+def test_router_trace_matches_jitted_inference(tiny_config):
+    cfg = dataclasses.replace(tiny_config, dmpel_experts=5)
+    model = cfg.create(jax.random.key(11))
+    bank = model.dmpel_lora_experts.action_out
+    bank.lora_b_expert_0.value = jnp.ones_like(bank.lora_b_expert_0.value)
+    obs = jax.tree.map(lambda x: x[:1], _observation(cfg))
+    inputs = {k: v for k, v in obs.to_dict().items() if v is not None}
+    inputs = jax.tree.map(lambda x: np.asarray(x[0]), inputs)
+    expected = model.dmpel_lora_router(model.dmpel_query(obs))[0]
+    ordinary = policy.Policy(model).infer(inputs)
+    assert "router_coefficients" not in ordinary
+    # LIBERO returns only actions after its output transform.
+    traced = policy.Policy(model, router_trace=True, output_transforms=[lambda x: {"actions": x["actions"]}])
+    result = msgpack_numpy.unpackb(msgpack_numpy.packb(traced.infer(inputs)))
+    np.testing.assert_allclose(result["actions"], ordinary["actions"], atol=1e-5)
+    weights = result["router_coefficients"]
+    assert weights.shape == (4, 5)
+    np.testing.assert_array_equal(np.count_nonzero(weights, axis=1), [3] * 4)
+    np.testing.assert_allclose(weights, expected, atol=1e-5)

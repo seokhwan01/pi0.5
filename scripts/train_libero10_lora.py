@@ -69,7 +69,9 @@ def parse_args():
     )
     replay.add_argument("--dmpel", action="store_true", help="Train routed LoRA experts with coefficient replay.")
     replay.add_argument(
-        "--dmpel-multimodal", action="store_true", help="Frozen Pi0.5 with four groups of routed LoRA experts."
+        "--dmpel-multimodal",
+        action="store_true",
+        help="Frozen Pi0.5 with routed vision Q/V, Gemma attention and FFN, and action projections.",
     )
     parser.add_argument("--dmpel-replay-steps", type=int, help="Legacy prompt-only DMPEL steps (default 100).")
     parser.add_argument("--dmpel-replay-epochs", type=int, help="Multimodal coefficient replay epochs (default 10).")
@@ -327,6 +329,7 @@ def run_sequence(args, plan, plan_hash, run_dir):
     }
     if args.dmpel_multimodal:
         signature["dmpel_replay_epochs"] = args.dmpel_replay_epochs
+        signature["dmpel_gemma_targets"] = ["q", "k", "v", "o", "gate", "up", "down"]
     elif args.dmpel:
         signature["dmpel_replay_steps"] = args.dmpel_replay_steps
     if per_task_norm:
