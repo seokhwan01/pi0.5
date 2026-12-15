@@ -401,7 +401,9 @@ CUDA_VISIBLE_DEVICES=6,7 XLA_PYTHON_CLIENT_MEM_FRACTION=0.95 \
   --replay-2pct --stop-after-tasks 5 --steps-per-task 10000 --batch-size 2 --fsdp-devices 1
 ```
 
-`--batch-size`는 **합친 뒤의 전체 배치 크기**입니다. 위 명령은 두 번째 태스크부터 매 업데이트에 현재 샘플 1개와 리플레이 샘플 1개를 사용합니다. 배치 크기는 짝수로 지정합니다. ER은 재시작할 때도 저장된 인덱스를 사용합니다.
+새 ER 실험에서 `--batch-size`는 **현재 태스크에서 가져오는 샘플 수**입니다. 두 번째 태스크부터 이전 태스크 전체를 합친 버퍼에서 같은 수를 추가합니다. 위 명령은 첫 태스크에서 2개, 이후에는 현재 2개와 리플레이 2개를 합쳐 4개로 학습합니다. `--batch-size 8`이면 첫 태스크는 8개, 이후는 8 + 8 = 16개입니다. 각 단계의 전체 배치는 GPU 수로 나누어떨어져야 합니다.
+
+새 ER 실험의 `run.json`에는 `"er_batch_mode": "per_loader"`가 기록됩니다. 이 항목이 없는 기존 실험은 원래 명령에 `--resume`을 추가하면 기존 전체 배치 기준과 저장된 인덱스를 유지합니다. 예를 들어 기존 배치 16은 첫 태스크 16개, 이후 8 + 8개입니다.
 
 `--replay-10pct`는 각 태스크의 실제 샘플 수에서 10%를 계산해 소수점 아래를 버립니다. 예를 들어 샘플이 9,571개면 957개를 보관합니다. 위 명령의 `--replay-2pct`를 `--replay-10pct`로 바꾸고 `--exp-name seq_lora_er10_actual_5tasks`처럼 새 실험 이름을 사용하세요. 배치는 계속 1:1로 섞습니다. 이전에 500개 고정으로 시작한 실험은 `--resume`에서 저장된 500개 설정을 이어갑니다.
 
@@ -417,8 +419,8 @@ uv run --no-sync python scripts/prepare_libero10.py \
   --task-order 5 8 7 0 1 3 4 6 9 2 --per-task-norm
 
 CUDA_VISIBLE_DEVICES=6,7 uv run --no-sync scripts/train_libero10_lora.py \
-  --plan data/libero10_paper_order_quantile_plan/plan.json --exp-name seq_lora_er1000_paper_quantile_seed42 \
-  --replay-samples-per-task 1000 --stop-after-tasks 5 --steps-per-task 10000 --batch-size 2 --fsdp-devices 1
+  --plan data/libero10_paper_order_quantile_plan/plan.json --exp-name seq_lora_er1000_paper_quantile_seed42_per_loader8 \
+  --replay-samples-per-task 1000 --stop-after-tasks 5 --steps-per-task 10000 --batch-size 8 --fsdp-devices 1
 ```
 
 이 모드의 체크포인트는 지금까지 학습한 각 태스크 통계를 포함합니다. 평가 방식은 서버를 시작할 때 선택합니다.
@@ -431,8 +433,8 @@ CUDA_VISIBLE_DEVICES=6,7 uv run --no-sync scripts/train_libero10_lora.py \
 ```bash
 python3 scripts/eval_libero_per_task.py \
   --ssh-host yina_server --remote-root /home/yina/seokhwan/openpi --gpu 6 \
-  --checkpoint checkpoints/pi05_libero_seq_lora/seq_lora_er1000_paper_quantile_seed42/task_04/9999 \
-  --output data/libero10_seq_lora_er1000_paper_quantile_seed42_eval_own_norm/task_04.json
+  --checkpoint checkpoints/pi05_libero_seq_lora/seq_lora_er1000_paper_quantile_seed42_per_loader8/task_04/9999 \
+  --output data/libero10_seq_lora_er1000_paper_quantile_seed42_per_loader8_eval_own_norm/task_04.json
 ```
 
 합산 결과는 `--output`에, 태스크별 JSON과 로그는 옆의 `task_04_details/`에 저장합니다. 같은 명령으로 재실행하면 저장된 태스크는 건너뜁니다. 기본 포트 `18023`이 사용 중이면 `--port`를 바꾸고, 영상이 필요하면 `--save-videos`를 추가합니다.

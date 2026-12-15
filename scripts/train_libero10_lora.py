@@ -39,7 +39,13 @@ def parse_args():
     parser.add_argument("--checkpoint-base-dir", type=Path, default=Path("checkpoints"))
     parser.add_argument("--steps-per-task", type=int, default=10_000)
     parser.add_argument(
-        "--batch-size", type=int, help="Batch size (default: 16 multimodal DMPEL, 8 legacy DMPEL, 1 otherwise)."
+        "--batch-size",
+        type=int,
+        help=(
+            "Current samples per update. New ER runs add the same number of replay samples after task 00. "
+            "Resume old ER runs with their original total batch size. "
+            "Defaults to 16 for multimodal DMPEL, 8 for legacy DMPEL, 1 otherwise."
+        ),
     )
     replay = parser.add_mutually_exclusive_group()
     replay.add_argument(
@@ -47,7 +53,7 @@ def parse_args():
         dest="replay_samples_per_task",
         action="store_const",
         const=REPLAY_SAMPLES_PER_TASK,
-        help="Store 100 samples per prior task; split the total batch evenly between current and replay.",
+        help="Store 100 samples per prior task for experience replay.",
     )
     replay.add_argument(
         "--replay-10pct",
@@ -103,8 +109,8 @@ def parse_args():
         parser.error("step counts, batch size, and device count must be positive; workers must be nonnegative")
     if args.replay_samples_per_task is not None and args.replay_samples_per_task <= 0:
         parser.error("--replay-samples-per-task must be positive")
-    if (args.replay_samples_per_task or args.replay_percent) and (args.batch_size % 2 or args.seed < 0):
-        parser.error("Experience replay requires an even total batch size and a nonnegative seed")
+    if (args.replay_samples_per_task or args.replay_percent) and args.seed < 0:
+        parser.error("Experience replay requires a nonnegative seed")
     if args.stage is not None and args.stage >= args.stop_after_tasks:
         parser.error("stage must precede --stop-after-tasks")
     args.plan = args.plan.resolve()
@@ -152,7 +158,22 @@ def dmpel_replay_path(run_dir, stage):
     return stage_dir(run_dir, stage) / REPLAY_FILE
 
 
-def make_stage_config(args, plan, run_dir, stage):
+def stage_batch_sizes(settings, stage):
+    """Return global (current, replay) counts for one optimizer update."""
+    size = settings["batch_size"]
+    if stage == 0 or not ("replay_samples_per_task" in settings or "replay_percent" in settings):
+        return size, 0
+    # Old ER manifests stored the combined batch size without a mode field.
+    if "er_batch_mode" not in settings:
+        if size % 2:
+            raise ValueError("Legacy ER requires an even total batch size")
+        size //= 2
+    elif settings["er_batch_mode"] != "per_loader":
+        raise ValueError("Unknown ER batch mode")
+    return size, size
+
+
+def make_stage_config(args, plan, run_dir, stage, *, batch_size):
     from openpi.training import config
     from openpi.training import weight_loaders
 
@@ -201,7 +222,7 @@ def make_stage_config(args, plan, run_dir, stage):
         wandb_enabled=args.wandb_enabled,
         resume=stage_dir(run_dir, stage).exists(),
         seed=args.seed + stage,
-        batch_size=args.batch_size,
+        batch_size=batch_size,
         fsdp_devices=args.fsdp_devices,
         num_workers=args.num_workers,
         num_train_steps=args.steps_per_task,
@@ -255,21 +276,23 @@ def train_stage(args, plan, run_dir):
 
     if not any(device.platform in ("gpu", "cuda", "rocm") for device in jax.devices()):
         raise RuntimeError("JAX did not detect a GPU. Check CUDA_VISIBLE_DEVICES and the JAX CUDA installation.")
-    train_config = make_stage_config(args, plan, run_dir, args.stage)
+    saved_signature = json.loads((run_dir / "run.json").read_text())
+    current, replay = stage_batch_sizes(saved_signature, args.stage)
+    train_config = make_stage_config(args, plan, run_dir, args.stage, batch_size=current + replay)
     replay_indices = None
-    if (args.replay_samples_per_task or args.replay_percent) and args.stage > 0:
-        saved_signature = json.loads((run_dir / "run.json").read_text())
+    if replay:
         counts = replay_counts(saved_signature, len(plan["tasks"]))
         if not counts:
             raise ValueError("Saved experiment is missing replay counts")
         replay_indices = load_replay_prefix(run_dir / "replay_indices.npy", counts, args.stage)
-        logging.info(
-            "ER has %d prior samples; each batch uses %d current + %d replay",
-            len(replay_indices),
-            args.batch_size // 2,
-            args.batch_size // 2,
-        )
-    logging.info("Starting stage %d for suite task %d", args.stage, plan["tasks"][args.stage]["suite_task_id"])
+    logging.info(
+        "Stage %d for suite task %d uses %d current + %d replay = %d samples per update",
+        args.stage,
+        plan["tasks"][args.stage]["suite_task_id"],
+        current,
+        replay,
+        train_config.batch_size,
+    )
     finalize = None
     if args.dmpel:
         from openpi.training import dmpel
@@ -320,6 +343,10 @@ def run_sequence(args, plan, plan_hash, run_dir):
                 np.save(replay_file, buffers, allow_pickle=False)
         if replay_settings:
             signature.update(replay_settings)
+            if not args.resume or "er_batch_mode" in saved_signature:
+                signature["er_batch_mode"] = "per_loader"
+            else:
+                logging.info("Resuming legacy ER with --batch-size as the combined batch size")
             signature["replay_indices_sha256"] = hashlib.sha256(replay_file.read_bytes()).hexdigest()
         if args.resume:
             if saved_signature != signature:
@@ -348,6 +375,9 @@ def run_sequence(args, plan, plan_hash, run_dir):
             }
             if counts:
                 metadata["replay_samples"] = sum(counts[:stage])
+                if "er_batch_mode" in signature:
+                    current, replay = stage_batch_sizes(signature, stage)
+                    metadata.update(current_batch_size=current, replay_batch_size=replay)
             norm_task_ids = order[: stage + 1] if per_task_norm else None
             if per_task_norm:
                 metadata["normalization"] = norm_mode
