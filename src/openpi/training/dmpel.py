@@ -98,10 +98,10 @@ def _record_epoch(state, data_loader):
     return np.concatenate(queries), np.concatenate(coefficients)
 
 
-def _fit_router_epochs(router, queries, targets, *, epochs, batch_size, seed):
+def fit_router_epochs(router, queries, targets, *, epochs, batch_size, seed, learning_rate=1e-3):
     """Shuffle all context/target pairs each epoch. Restore the lowest-loss epoch."""
     graph, params = nnx.split(router)
-    optimizer = optax.chain(optax.clip_by_global_norm(100.0), optax.adamw(1e-3, weight_decay=0.01))
+    optimizer = optax.chain(optax.clip_by_global_norm(100.0), optax.adamw(learning_rate, weight_decay=0.01))
     opt_state = optimizer.init(params)
     rng = np.random.default_rng(seed)
     sharding = router.output.bias.value.sharding
@@ -137,6 +137,19 @@ def _fit_router_epochs(router, queries, targets, *, epochs, batch_size, seed):
     nnx.update(router, best)
 
 
+def load_replay_record(path, *, query_width, groups, experts):
+    with np.load(path, allow_pickle=False) as record:
+        query, coefficients = record["query"], record["coefficients"]
+    if (
+        query.ndim != 2
+        or not len(query)
+        or query.shape[1] != query_width
+        or coefficients.shape != (len(query), groups, experts)
+    ):
+        raise ValueError(f"Invalid DMPEL replay data in {path}")
+    return query, coefficients
+
+
 def finish_stage(
     state,
     observation,
@@ -165,20 +178,14 @@ def finish_stage(
         coefficients = np.asarray(jax.device_get(router(jax.device_put(query, router_sharding))))
     all_queries, all_coefficients = [query], [coefficients]
     for expert_count, path in enumerate(prior, 1):
-        with np.load(path, allow_pickle=False) as record:
-            old_query, old_coefficients = record["query"], record["coefficients"]
-        if (
-            old_query.ndim != 2
-            or not len(old_query)
-            or old_query.shape[1:] != query.shape[1:]
-            or old_coefficients.shape != (len(old_query), router.groups, expert_count)
-        ):
-            raise ValueError(f"Invalid DMPEL replay data in {path}")
+        old_query, old_coefficients = load_replay_record(
+            path, query_width=query.shape[1], groups=router.groups, experts=expert_count
+        )
         all_queries.append(old_query)
         all_coefficients.append(np.pad(old_coefficients, ((0, 0), (0, 0), (0, router.experts - expert_count))))
 
     if prior and model.dmpel_multimodal and replay_epochs:
-        _fit_router_epochs(
+        fit_router_epochs(
             router,
             np.concatenate(all_queries),
             np.concatenate(all_coefficients),
