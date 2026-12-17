@@ -253,7 +253,7 @@ def evaluate_task(args, ssh, task_id, path):
                 stop(server)
 
 
-def run(args):
+def run(args, *, existing_ssh=None):
     if not (LIBERO_ENV / "bin/python").is_file():
         raise FileNotFoundError(f"Prepare the local LIBERO environment at {LIBERO_ENV} first")
     output = args.output.resolve()
@@ -261,7 +261,8 @@ def run(args):
     work_dir.mkdir(parents=True, exist_ok=True)
     with (work_dir / ".lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        with ssh_connection(args) as ssh:
+        connection = ssh_connection(args) if existing_ssh is None else contextlib.nullcontext(existing_ssh)
+        with connection as ssh:
             tasks, plan_hash = checkpoint_tasks(args, ssh)
             manifest = {
                 "ssh_host": args.ssh_host,
