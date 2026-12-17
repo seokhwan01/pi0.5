@@ -34,6 +34,8 @@ class Checkpoint:
     stage_norm_task_id: int | None = None
     # Include DMPEL router weights in each action response.
     router_trace: bool = False
+    # Override selected groups in checkpoint Expert order, e.g. "vision=2,0 action=0,1".
+    router_weights: str | None = None
 
 
 @dataclasses.dataclass
@@ -102,6 +104,7 @@ def create_policy(args: Args) -> _policy.Policy:
                 norm_task_id=args.policy.norm_task_id,
                 stage_norm_task_id=args.policy.stage_norm_task_id,
                 router_trace=args.policy.router_trace,
+                router_weights=args.policy.router_weights,
             )
         case Default():
             return create_default_policy(args.env, default_prompt=args.default_prompt)

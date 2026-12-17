@@ -38,7 +38,12 @@ def parse_args():
     parser.add_argument(
         "--router-trace", action="store_true", help="Save DMPEL routing CSVs and show weights with --live-preview"
     )
+    parser.add_argument(
+        "--router-weights", help='Override multimodal DMPEL coefficients in Expert order, e.g. "vision=2,0 action=0,1"'
+    )
     args = parser.parse_args()
+    if args.router_weights is not None and args.policy_config != "pi05_libero_dmpel_multimodal":
+        parser.error("--router-weights requires --policy-config pi05_libero_dmpel_multimodal")
     if args.router_trace and args.policy_config not in ("pi05_libero_dmpel_multimodal", "pi05_libero_dmpel"):
         parser.error("--router-trace requires a DMPEL --policy-config")
     if (
@@ -141,6 +146,7 @@ def checkpoint_tasks(args, ssh):
 
 
 def remote_server_command(args, task_id):
+    router_weights = getattr(args, "router_weights", None)
     serve = shlex.join(
         [
             "env",
@@ -159,6 +165,7 @@ def remote_server_command(args, task_id):
             "--policy.norm-task-id",
             str(task_id),
             *(["--policy.router-trace"] if args.router_trace else []),
+            *(["--policy.router-weights", router_weights] if router_weights is not None else []),
         ]
     )
     # Hold the remote server while this SSH channel's stdin is open. EOF cleans up the exact child we started.
@@ -272,6 +279,8 @@ def run(args):
             if args.router_trace:
                 manifest["router_trace"] = True
                 print(f"DMPEL routing CSVs: {work_dir / 'router'}", flush=True)
+            if (router_weights := getattr(args, "router_weights", None)) is not None:
+                manifest["router_weights"] = router_weights
             manifest_path = work_dir / "run.json"
             if manifest_path.is_file():
                 if json.loads(manifest_path.read_text()) != manifest:

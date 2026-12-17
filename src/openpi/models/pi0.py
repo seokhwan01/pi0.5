@@ -176,10 +176,13 @@ class Pi0(_model.BaseModel):
             return self.dmpel_context(observation)[0]
         return self._prompt_query(observation)
 
-    def _route(self, observation, rng=None):
+    def _route(self, observation, rng=None, *, router_weights=None):
         if self.dmpel_multimodal:
             context, hidden = self.dmpel_context(observation)
             coefficients = self.dmpel_lora_router(context)
+            if router_weights is not None:
+                for group, weights in router_weights.items():
+                    coefficients = coefficients.at[:, group, :].set(weights)
             return coefficients, self.dmpel_lora_experts(coefficients, rng), hidden
         if self.dmpel_experts:
             return self.dmpel_lora_router(self.dmpel_query(observation)), None, None
@@ -329,12 +332,17 @@ class Pi0(_model.BaseModel):
         *,
         num_steps: int | at.Int[at.Array, ""] = 10,
         noise: at.Float[at.Array, "b ah ad"] | None = None,
+        router_weights: dict[int, jax.Array] | None = None,
     ) -> _model.Actions:
-        actions, _ = self.sample_actions_with_router(rng, observation, num_steps=num_steps, noise=noise)
+        actions, _ = self.sample_actions_with_router(
+            rng, observation, num_steps=num_steps, noise=noise, router_weights=router_weights
+        )
         return actions
 
-    def sample_actions_with_router(self, rng, observation, *, num_steps=10, noise=None):
-        """Return the actions and the post-top-k coefficients used for this entire chunk."""
+    def sample_actions_with_router(self, rng, observation, *, num_steps=10, noise=None, router_weights=None):
+        """Return the actions and the coefficients used for this entire chunk."""
+        if router_weights is not None and not self.dmpel_multimodal:
+            raise ValueError("Router overrides require multimodal DMPEL")
         observation = _model.preprocess_observation(None, observation, train=False)
         # note that we use the convention more common in diffusion literature, where t=1 is noise and t=0 is the target
         # distribution. yes, this is the opposite of the pi0 paper, and I'm sorry.
@@ -344,7 +352,7 @@ class Pi0(_model.BaseModel):
             noise = jax.random.normal(rng, (batch_size, self.action_horizon, self.action_dim))
 
         # first fill KV cache with a forward pass of the prefix
-        coefficients, adapters, hidden = self._route(observation)
+        coefficients, adapters, hidden = self._route(observation, router_weights=router_weights)
         prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation, adapters=adapters, hidden=hidden)
         prefix_attn_mask = make_attn_mask(prefix_mask, prefix_ar_mask)
         positions = jnp.cumsum(prefix_mask, axis=1) - 1

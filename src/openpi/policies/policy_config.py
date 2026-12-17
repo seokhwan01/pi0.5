@@ -17,6 +17,28 @@ from openpi.training import config as _config
 import openpi.transforms as transforms
 
 
+def _parse_router_weights(spec: str, experts: int) -> dict[int, jnp.ndarray]:
+    """Parse group=E0,E1,... rows in checkpoint expert order."""
+    rows = {}
+    for entry in spec.split():
+        group, _, numbers = entry.partition("=")
+        if group not in dmpel.GROUPS:
+            raise ValueError(f"Expected group=weights in {dmpel.GROUPS}, got {entry!r}")
+        index = dmpel.GROUPS.index(group)
+        if index in rows:
+            raise ValueError(f"Duplicate router override for {group}")
+        try:
+            weights = [float(number) for number in numbers.split(",")]
+        except ValueError as exc:
+            raise ValueError(f"Invalid router weights for {group}: {numbers!r}") from exc
+        if len(weights) != experts or any(not 0 <= weight <= 2 for weight in weights):
+            raise ValueError(f"{group} requires exactly {experts} finite coefficients in [0, 2]")
+        rows[index] = jnp.asarray(weights, dtype=jnp.float32)
+    if not rows:
+        raise ValueError("Specify at least one router override such as vision=2,0")
+    return rows
+
+
 def create_trained_policy(
     train_config: _config.TrainConfig,
     checkpoint_dir: pathlib.Path | str,
@@ -28,6 +50,7 @@ def create_trained_policy(
     norm_task_id: int | None = None,
     stage_norm_task_id: int | None = None,
     router_trace: bool = False,
+    router_weights: str | None = None,
     pytorch_device: str | None = None,
 ) -> _policy.Policy:
     """Create a policy from a trained checkpoint.
@@ -45,6 +68,7 @@ def create_trained_policy(
         norm_task_id: LIBERO suite task ID for checkpoints with task-specific normalization.
         stage_norm_task_id: Use this training-stage task's stats for all requests, even on other tasks.
         router_trace: Return DMPEL routing and the expert order in the checkpoint completion record.
+        router_weights: Space-delimited group=E0,E1,... overrides for multimodal DMPEL checkpoints.
         pytorch_device: Device to use for PyTorch models (e.g., "cpu", "cuda", "cuda:0").
                       If None and is_pytorch=True, will use "cuda" if available, otherwise "cpu".
 
@@ -86,6 +110,9 @@ def create_trained_policy(
     if router_trace and (is_pytorch or not getattr(train_config.model, "dmpel_experts", 0)):
         raise ValueError("--policy.router-trace requires a JAX DMPEL checkpoint")
 
+    if router_weights is not None and (is_pytorch or not getattr(train_config.model, "dmpel_multimodal", False)):
+        raise ValueError("--policy.router-weights requires a JAX multimodal DMPEL checkpoint")
+
     logging.info("Loading model...")
     if is_pytorch:
         model = train_config.model.load_pytorch(train_config, weight_path)
@@ -105,6 +132,10 @@ def create_trained_policy(
             groups = len(dmpel.GROUPS) if model_config.dmpel_multimodal else 2
             experts = params["dmpel_lora_router"]["output"]["bias"].shape[0] // groups
             model_config = dataclasses.replace(model_config, dmpel_experts=experts)
+            if router_weights is not None:
+                overrides = _parse_router_weights(router_weights, experts)
+                sample_kwargs = {**(sample_kwargs or {}), "router_weights": overrides}
+                logging.info("Overriding DMPEL router coefficients: %s", router_weights)
         model = model_config.load(params)
 
     # Determine the device to use for PyTorch models

@@ -13,6 +13,7 @@ from openpi.models import lora
 from openpi.models import pi0
 from openpi.models import siglip
 from openpi.policies import policy
+from openpi.policies import policy_config
 from openpi.training import config
 from openpi.training import data_loader
 from openpi.training import dmpel as replay
@@ -253,3 +254,24 @@ def test_router_trace_matches_jitted_inference(tiny_config):
     assert weights.shape == (4, 5)
     np.testing.assert_array_equal(np.count_nonzero(weights, axis=1), [3] * 4)
     np.testing.assert_allclose(weights, expected, atol=1e-5)
+
+
+def test_manual_router_weights_affect_actions_and_trace(tiny_config):
+    cfg = dataclasses.replace(tiny_config, dmpel_experts=4)
+    model = cfg.create(jax.random.key(11))
+    bank = model.dmpel_lora_experts.action_out
+    bank.lora_b_expert_0.value = jnp.ones_like(bank.lora_b_expert_0.value)
+    obs = jax.tree.map(lambda x: x[:1], _observation(cfg))
+    inputs = {k: v for k, v in obs.to_dict().items() if v is not None}
+    inputs = jax.tree.map(lambda x: np.asarray(x[0]), inputs)
+    kwargs = {"num_steps": 2}
+    ordinary = policy.Policy(model, router_trace=True, sample_kwargs=kwargs).infer(inputs)
+    overrides = policy_config._parse_router_weights("vision=2,0,0,0 projection=2,0,0,0", 4)  # noqa: SLF001
+    forced_kwargs = {**kwargs, "router_weights": overrides}
+    traced = policy.Policy(model, router_trace=True, sample_kwargs=forced_kwargs).infer(inputs)
+    np.testing.assert_array_equal(traced["router_coefficients"][[0, 3]], [[2, 0, 0, 0]] * 2)
+    np.testing.assert_allclose(traced["router_coefficients"][1:3], ordinary["router_coefficients"][1:3])
+    assert not np.allclose(traced["actions"], ordinary["actions"])
+    silent = policy.Policy(model, sample_kwargs=forced_kwargs).infer(inputs)
+    np.testing.assert_allclose(silent["actions"], traced["actions"], atol=1e-5)
+    assert "router_coefficients" not in silent
