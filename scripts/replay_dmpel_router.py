@@ -80,6 +80,13 @@ def run(args):
             queries.append(query)
             targets.append(np.pad(coefficients, ((0, 0), (0, 0), (0, args.stage - stage))))
 
+        logging.info(
+            "Starting router replay for stage %02d with %d contexts, batch size %d, and learning rate %g",
+            args.stage,
+            sum(map(len, queries)),
+            args.batch_size,
+            args.learning_rate,
+        )
         dmpel.fit_router_epochs(
             router,
             np.concatenate(queries),
@@ -91,6 +98,7 @@ def run(args):
         )
         params[ROUTER_KEY] = jax.tree.map(np.asarray, nnx.state(router).to_pure_dict())
 
+        logging.info("Saving evaluation checkpoint to %s", output_dir / checkpoint.name)
         with tempfile.TemporaryDirectory(dir=output_dir.parent) as staging:
             staged_run = Path(staging) / "run"
             staged_checkpoint = staged_run / checkpoint.name
@@ -111,5 +119,6 @@ def run(args):
 
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    logging.basicConfig(level=logging.INFO, format="%(message)s", force=True)
+    logging.getLogger("absl").setLevel(logging.WARNING)
     run(parse_args())
