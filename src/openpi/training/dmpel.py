@@ -2,6 +2,7 @@ import dataclasses
 import logging
 from pathlib import Path
 
+from flax import traverse_util
 import flax.nnx as nnx
 import jax
 import jax.numpy as jnp
@@ -9,6 +10,7 @@ import numpy as np
 import optax
 
 REPLAY_FILE = "dmpel_coefficients.npz"
+PRE_REPLAY_ROUTER_FILE = "dmpel_router_pre_replay.npz"
 
 
 def _orthogonal_factor(initial, previous, *, packed_projections):
@@ -159,6 +161,7 @@ def finish_stage(
     destination: Path,
     replay_steps: int,
     replay_epochs: int | None = None,
+    replay_learning_rate: float = 1e-3,
     seed: int = 0,
 ):
     """Save the stage's original coefficients and consolidate only the router."""
@@ -185,6 +188,13 @@ def finish_stage(
         all_coefficients.append(np.pad(old_coefficients, ((0, 0), (0, 0), (0, router.experts - expert_count))))
 
     if prior and model.dmpel_multimodal and replay_epochs:
+        snapshot = destination.with_name(PRE_REPLAY_ROUTER_FILE)
+        weights = jax.device_get(nnx.state(router).to_pure_dict())
+        temporary = snapshot.with_suffix(".tmp")
+        with temporary.open("wb") as stream:
+            np.savez(stream, **traverse_util.flatten_dict(weights, sep="/"))
+        temporary.replace(snapshot)
+        logging.info("Saved pre-replay router to %s; replay learning rate %g", snapshot, replay_learning_rate)
         fit_router_epochs(
             router,
             np.concatenate(all_queries),
@@ -192,6 +202,7 @@ def finish_stage(
             epochs=replay_epochs,
             batch_size=observation.state.shape[0],
             seed=seed,
+            learning_rate=replay_learning_rate,
         )
     elif prior and not model.dmpel_multimodal and replay_steps:
         loss = _fit_router(

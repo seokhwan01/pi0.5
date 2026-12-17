@@ -1,5 +1,6 @@
 import dataclasses
 
+from flax import traverse_util
 import flax.nnx as nnx
 import jax
 import jax.numpy as jnp
@@ -175,6 +176,12 @@ def test_record_each_observation_and_replay_only_router(tiny_config, tmp_path):
             assert data["coefficients"].shape == (5, 4, stage + 1)
             np.testing.assert_array_equal(data["query"][:, -1], np.arange(5))
         if stage:
+            with np.load(tmp_path / replay.PRE_REPLAY_ROUTER_FILE, allow_pickle=False) as saved:
+                before = params["dmpel_lora_router"].to_pure_dict()
+                expected = traverse_util.flatten_dict(before, sep="/")
+                assert set(saved.files) == set(expected)
+                for key, value in expected.items():
+                    np.testing.assert_array_equal(saved[key], value)
             for name in params:
                 if name != "dmpel_lora_router":
                     jax.tree.map(

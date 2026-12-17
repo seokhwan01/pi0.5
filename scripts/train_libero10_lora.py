@@ -6,6 +6,7 @@ import functools
 import hashlib
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import shutil
@@ -75,6 +76,9 @@ def parse_args():
     )
     parser.add_argument("--dmpel-replay-steps", type=int, help="Legacy prompt-only DMPEL steps (default 100).")
     parser.add_argument("--dmpel-replay-epochs", type=int, help="Multimodal coefficient replay epochs (default 10).")
+    parser.add_argument(
+        "--dmpel-replay-lr", type=float, help="Multimodal coefficient replay learning rate (default 1e-3)."
+    )
     parser.add_argument("--fsdp-devices", type=int, default=1)
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--save-interval", type=int, default=1000)
@@ -95,6 +99,12 @@ def parse_args():
             parser.error("Use --dmpel-replay-epochs with --dmpel-multimodal")
     elif args.dmpel_replay_epochs is not None:
         parser.error("--dmpel-replay-epochs requires --dmpel-multimodal")
+    if args.dmpel_replay_lr is not None and not args.dmpel_multimodal:
+        parser.error("--dmpel-replay-lr requires --dmpel-multimodal")
+    if args.dmpel_replay_lr is None:
+        args.dmpel_replay_lr = 1e-3
+    if not math.isfinite(args.dmpel_replay_lr) or args.dmpel_replay_lr <= 0:
+        parser.error("--dmpel-replay-lr must be finite and positive")
     if args.dmpel_replay_epochs is None:
         args.dmpel_replay_epochs = 10
     if args.dmpel_replay_steps is None:
@@ -305,6 +315,7 @@ def train_stage(args, plan, run_dir):
             destination=dmpel_replay_path(run_dir, args.stage),
             replay_steps=args.dmpel_replay_steps,
             replay_epochs=args.dmpel_replay_epochs if args.dmpel_multimodal else None,
+            replay_learning_rate=args.dmpel_replay_lr,
             seed=train_config.seed,
         )
     train.main(
@@ -329,6 +340,7 @@ def run_sequence(args, plan, plan_hash, run_dir):
     }
     if args.dmpel_multimodal:
         signature["dmpel_replay_epochs"] = args.dmpel_replay_epochs
+        signature["dmpel_replay_lr"] = args.dmpel_replay_lr
         signature["dmpel_gemma_targets"] = ["q", "k", "v", "o", "gate", "up", "down"]
     elif args.dmpel:
         signature["dmpel_replay_steps"] = args.dmpel_replay_steps
@@ -339,6 +351,8 @@ def run_sequence(args, plan, plan_hash, run_dir):
         run_file = run_dir / "run.json"
         replay_file = run_dir / "replay_indices.npy"
         saved_signature = json.loads(run_file.read_text()) if args.resume else None
+        if args.resume and args.dmpel_multimodal:
+            saved_signature.setdefault("dmpel_replay_lr", 1e-3)
         replay_settings, buffers = prepare_replay(args, plan["tasks"], saved_signature)
         if not args.resume:
             run_dir.mkdir()

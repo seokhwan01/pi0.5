@@ -9,6 +9,7 @@ import shutil
 import tempfile
 
 from filelock import FileLock
+from flax import traverse_util
 import flax.nnx as nnx
 import jax
 import numpy as np
@@ -32,6 +33,9 @@ def parse_args():
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--epochs", type=int, default=10)
     parser.add_argument("--seed", type=int, help="Defaults to the run seed plus the stage index.")
+    parser.add_argument(
+        "--pre-replay", action="store_true", help="Start from the saved router before coefficient replay."
+    )
     args = parser.parse_args()
     if not math.isfinite(args.learning_rate) or args.learning_rate <= 0:
         parser.error("--learning-rate must be finite and positive")
@@ -65,6 +69,11 @@ def run(args):
         query_width = router_params["input"]["kernel"].shape[0]
         groups = len(dmpel_model.GROUPS)
         experts = args.stage + 1
+        if args.pre_replay:
+            snapshot = stage_dir / dmpel.PRE_REPLAY_ROUTER_FILE
+            with np.load(snapshot, allow_pickle=False) as record:
+                router_params = traverse_util.unflatten_dict(dict(record), sep="/")
+            logging.info("Starting from pre-replay router %s", snapshot)
         router = DmpelRouter(query_width, experts, groups=groups, rngs=nnx.Rngs(seed))
         router_state = nnx.state(router)
         router_state.replace_by_pure_dict(jax.device_put(router_params))
@@ -111,6 +120,7 @@ def run(args):
                 "batch_size": args.batch_size,
                 "epochs": args.epochs,
                 "seed": seed,
+                "pre_replay": args.pre_replay,
             }
             (staged_run / "completed.json").write_text(json.dumps(marker, indent=2) + "\n")
             staged_run.rename(output_dir)
