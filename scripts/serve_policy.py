@@ -36,6 +36,8 @@ class Checkpoint:
     router_trace: bool = False
     # Override selected groups in checkpoint Expert order, e.g. "vision=2,0 action=0,1".
     router_weights: str | None = None
+    # Restore the router saved before coefficient replay. The first stage has no replay.
+    pre_replay_router: bool = False
 
 
 @dataclasses.dataclass
@@ -105,6 +107,7 @@ def create_policy(args: Args) -> _policy.Policy:
                 stage_norm_task_id=args.policy.stage_norm_task_id,
                 router_trace=args.policy.router_trace,
                 router_weights=args.policy.router_weights,
+                pre_replay_router=args.policy.pre_replay_router,
             )
         case Default():
             return create_default_policy(args.env, default_prompt=args.default_prompt)

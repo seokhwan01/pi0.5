@@ -182,6 +182,10 @@ def test_record_each_observation_and_replay_only_router(tiny_config, tmp_path):
                 assert set(saved.files) == set(expected)
                 for key, value in expected.items():
                     np.testing.assert_array_equal(saved[key], value)
+            restored = replay.load_pre_replay_router(
+                tmp_path / replay.PRE_REPLAY_ROUTER_FILE, updated.params["dmpel_lora_router"].to_pure_dict()
+            )
+            jax.tree.map(np.testing.assert_array_equal, before, restored)
             for name in params:
                 if name != "dmpel_lora_router":
                     jax.tree.map(

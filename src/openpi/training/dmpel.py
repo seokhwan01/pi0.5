@@ -152,6 +152,18 @@ def load_replay_record(path, *, query_width, groups, experts):
     return query, coefficients
 
 
+def load_pre_replay_router(path, reference):
+    expected = traverse_util.flatten_dict(reference, sep="/")
+    with np.load(path, allow_pickle=False) as record:
+        if set(record.files) != set(expected):
+            raise ValueError(f"Pre-replay router keys differ from the checkpoint: {path}")
+        weights = dict(record)
+    for name, value in weights.items():
+        if value.shape != expected[name].shape or value.dtype != expected[name].dtype:
+            raise ValueError(f"Invalid pre-replay router parameter {name} in {path}")
+    return traverse_util.unflatten_dict(weights, sep="/")
+
+
 def finish_stage(
     state,
     observation,

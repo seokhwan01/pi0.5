@@ -1,4 +1,4 @@
-"""Evaluate one LIBERO checkpoint with a fresh policy server for each task."""
+"""Evaluate LIBERO checkpoints with a fresh policy server for each task."""
 
 import argparse
 import contextlib
@@ -13,6 +13,7 @@ import tempfile
 import time
 
 from summarize_libero10_cl import read_stage_results
+from summarize_libero10_cl import write_report
 
 ROOT = Path(__file__).resolve().parents[1]
 LIBERO_ENV = ROOT / "examples/libero/.venv"
@@ -22,8 +23,13 @@ def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ssh-host", required=True, help="SSH destination or an alias from ~/.ssh/config")
     parser.add_argument("--remote-root", required=True, help="OpenPI checkout on the GPU server")
-    parser.add_argument("--checkpoint", required=True, help="Final checkpoint path on the GPU server")
-    parser.add_argument("--output", required=True, type=Path, help="Local JSON file for the combined result")
+    checkpoints = parser.add_mutually_exclusive_group(required=True)
+    checkpoints.add_argument("--checkpoint", help="Final checkpoint path on the GPU server")
+    checkpoints.add_argument("--checkpoints", nargs="+", help="Final checkpoints in training-stage order")
+    parser.add_argument("--output", type=Path, help="Local JSON file for one checkpoint")
+    parser.add_argument("--output-dir", type=Path, help="Local results directory for --checkpoints")
+    parser.add_argument("--plan", type=Path, help="Local LIBERO training plan for --checkpoints")
+    parser.add_argument("--method", help="Method label for the triangle report (defaults to the policy config)")
     parser.add_argument("--gpu", required=True, type=int)
     parser.add_argument("--port", default=18023, type=int, help="Local and remote SSH tunnel port")
     parser.add_argument("--policy-config", default="pi05_libero_seq_lora")
@@ -41,9 +47,19 @@ def parse_args():
     parser.add_argument(
         "--router-weights", help='Override multimodal DMPEL coefficients in Expert order, e.g. "vision=2,0 action=0,1"'
     )
+    parser.add_argument("--pre-replay-router", action="store_true", help="Use the router saved before replay.")
     args = parser.parse_args()
+    if args.checkpoints:
+        if args.output_dir is None or args.plan is None or args.output is not None or args.task_ids is not None:
+            parser.error("--checkpoints requires --output-dir and --plan, and reads task IDs from the checkpoints")
+        if len(args.checkpoints) > 10:
+            parser.error("Specify at most ten training-stage checkpoints")
+    elif args.output is None or any(value is not None for value in (args.output_dir, args.plan, args.method)):
+        parser.error("--checkpoint requires --output; --output-dir, --plan, and --method are for --checkpoints")
     if args.router_weights is not None and args.policy_config != "pi05_libero_dmpel_multimodal":
         parser.error("--router-weights requires --policy-config pi05_libero_dmpel_multimodal")
+    if args.pre_replay_router and args.policy_config != "pi05_libero_dmpel_multimodal":
+        parser.error("--pre-replay-router requires --policy-config pi05_libero_dmpel_multimodal")
     if args.router_trace and args.policy_config not in ("pi05_libero_dmpel_multimodal", "pi05_libero_dmpel"):
         parser.error("--router-trace requires a DMPEL --policy-config")
     if (
@@ -52,8 +68,8 @@ def parse_args():
         or min(args.trials_per_task, args.startup_timeout, args.idle_timeout) <= 0
     ):
         parser.error("Specify a valid port and GPU index, positive trial count, and positive timeouts")
-    if not PurePosixPath(args.checkpoint).name.isdigit():
-        parser.error("--checkpoint must end with the final numeric JAX checkpoint step, such as 9999")
+    if any(not PurePosixPath(path).name.isdigit() for path in args.checkpoints or [args.checkpoint]):
+        parser.error("Checkpoint paths must end with a numeric JAX checkpoint step, such as 9999")
     return args
 
 
@@ -166,6 +182,7 @@ def remote_server_command(args, task_id):
             str(task_id),
             *(["--policy.router-trace"] if args.router_trace else []),
             *(["--policy.router-weights", router_weights] if router_weights is not None else []),
+            *(["--policy.pre-replay-router"] if getattr(args, "pre_replay_router", False) else []),
         ]
     )
     # Hold the remote server while this SSH channel's stdin is open. EOF cleans up the exact child we started.
@@ -282,6 +299,8 @@ def run(args, *, existing_ssh=None):
                 print(f"DMPEL routing CSVs: {work_dir / 'router'}", flush=True)
             if (router_weights := getattr(args, "router_weights", None)) is not None:
                 manifest["router_weights"] = router_weights
+            if getattr(args, "pre_replay_router", False):
+                manifest["pre_replay_router"] = True
             manifest_path = work_dir / "run.json"
             if manifest_path.is_file():
                 if json.loads(manifest_path.read_text()) != manifest:
@@ -314,9 +333,30 @@ def run(args, *, existing_ssh=None):
             print(f"Saved {sum(row['successes'] for row in rows)}/{sum(row['trials'] for row in rows)} to {output}")
 
 
+def run_triangle(args):
+    plan = json.loads(args.plan.read_text())
+    order = [task["suite_task_id"] for task in plan["tasks"]]
+    if plan.get("suite") != args.suite or sorted(order) != list(range(10)):
+        raise ValueError(f"{args.plan}: expected a {args.suite} plan with ten distinct task IDs")
+
+    with ssh_connection(args) as ssh:
+        for stage, checkpoint in enumerate(args.checkpoints):
+            cell = argparse.Namespace(**(vars(args) | {"checkpoint": checkpoint}))
+            tasks, _ = checkpoint_tasks(cell, ssh)
+            if tasks != order[: stage + 1]:
+                raise ValueError(f"{checkpoint}: learned task order {tasks} differs from the plan at stage {stage}")
+            cell.output = args.output_dir / f"task_{stage:02d}.json"
+            run(cell, existing_ssh=ssh)
+    write_report(args.plan, args.output_dir, args.output_dir, len(args.checkpoints), args.method or args.policy_config)
+
+
 if __name__ == "__main__":
     try:
-        run(parse_args())
+        args = parse_args()
+        if args.checkpoints:
+            run_triangle(args)
+        else:
+            run(args)
     except KeyboardInterrupt:
         raise SystemExit(130) from None
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:

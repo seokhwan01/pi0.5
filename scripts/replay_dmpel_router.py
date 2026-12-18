@@ -9,7 +9,6 @@ import shutil
 import tempfile
 
 from filelock import FileLock
-from flax import traverse_util
 import flax.nnx as nnx
 import jax
 import numpy as np
@@ -71,8 +70,7 @@ def run(args):
         experts = args.stage + 1
         if args.pre_replay:
             snapshot = stage_dir / dmpel.PRE_REPLAY_ROUTER_FILE
-            with np.load(snapshot, allow_pickle=False) as record:
-                router_params = traverse_util.unflatten_dict(dict(record), sep="/")
+            router_params = dmpel.load_pre_replay_router(snapshot, router_params)
             logging.info("Starting from pre-replay router %s", snapshot)
         router = DmpelRouter(query_width, experts, groups=groups, rngs=nnx.Rngs(seed))
         router_state = nnx.state(router)

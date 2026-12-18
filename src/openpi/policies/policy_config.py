@@ -5,6 +5,7 @@ import os
 import pathlib
 from typing import Any
 
+import jax
 import jax.numpy as jnp
 
 import openpi.models.dmpel as dmpel
@@ -14,6 +15,7 @@ import openpi.shared.download as download
 import openpi.shared.normalize as _normalize
 from openpi.training import checkpoints as _checkpoints
 from openpi.training import config as _config
+from openpi.training import dmpel as _dmpel_training
 import openpi.transforms as transforms
 
 
@@ -51,6 +53,7 @@ def create_trained_policy(
     stage_norm_task_id: int | None = None,
     router_trace: bool = False,
     router_weights: str | None = None,
+    pre_replay_router: bool = False,
     pytorch_device: str | None = None,
 ) -> _policy.Policy:
     """Create a policy from a trained checkpoint.
@@ -69,6 +72,7 @@ def create_trained_policy(
         stage_norm_task_id: Use this training-stage task's stats for all requests, even on other tasks.
         router_trace: Return DMPEL routing and the expert order in the checkpoint completion record.
         router_weights: Space-delimited group=E0,E1,... overrides for multimodal DMPEL checkpoints.
+        pre_replay_router: Restore the saved pre-replay router while keeping the existing policy weights.
         pytorch_device: Device to use for PyTorch models (e.g., "cpu", "cuda", "cuda:0").
                       If None and is_pytorch=True, will use "cuda" if available, otherwise "cpu".
 
@@ -112,6 +116,8 @@ def create_trained_policy(
 
     if router_weights is not None and (is_pytorch or not getattr(train_config.model, "dmpel_multimodal", False)):
         raise ValueError("--policy.router-weights requires a JAX multimodal DMPEL checkpoint")
+    if pre_replay_router and (is_pytorch or not getattr(train_config.model, "dmpel_multimodal", False)):
+        raise ValueError("--policy.pre-replay-router requires a JAX multimodal DMPEL checkpoint")
 
     logging.info("Loading model...")
     if is_pytorch:
@@ -132,6 +138,14 @@ def create_trained_policy(
             groups = len(dmpel.GROUPS) if model_config.dmpel_multimodal else 2
             experts = params["dmpel_lora_router"]["output"]["bias"].shape[0] // groups
             model_config = dataclasses.replace(model_config, dmpel_experts=experts)
+            if pre_replay_router and experts > 1:
+                snapshot = checkpoint_dir.parent / _dmpel_training.PRE_REPLAY_ROUTER_FILE
+                reference = params["dmpel_lora_router"]
+                weights = _dmpel_training.load_pre_replay_router(snapshot, reference)
+                params["dmpel_lora_router"] = jax.tree.map(
+                    lambda value, old: jax.device_put(value, old.sharding), weights, reference
+                )
+                logging.info("Using DMPEL pre-replay router from %s", snapshot)
             if router_weights is not None:
                 overrides = _parse_router_weights(router_weights, experts)
                 sample_kwargs = {**(sample_kwargs or {}), "router_weights": overrides}
@@ -148,6 +162,8 @@ def create_trained_policy(
             pytorch_device = "cpu"
 
     metadata = train_config.policy_metadata
+    if pre_replay_router:
+        metadata = {**(metadata or {}), "pre_replay_router": True}
     if router_trace:
         marker = json.loads((checkpoint_dir.parent / "completed.json").read_text())
         task_ids = marker["seen_suite_task_ids"]
